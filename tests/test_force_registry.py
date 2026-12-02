@@ -89,3 +89,15 @@ def test_bonds_angles_and_exclusions_use_particle_indices(ids):
         tuple(nonbonded.getExclusionParticles(i))
         for i in range(nonbonded.getNumExclusions())
     } == {(0, 1), (1, 2)}
+
+
+def test_remove_managed_force_preserves_external_forces():
+    fm = manager()
+    fm.system.addForce(external(1))
+    fm.register_force(external(2), "managed")
+    ctx = Context(fm.system, VerletIntegrator(.001), Platform.getPlatformByName("Reference"))
+    ctx.setPositions([[1., 0., 0.]])
+    fm.removeForce(ctx, "managed")
+    assert fm.system.getNumForces() == 1
+    assert fm.force_name_map == {}
+    assert ctx.getState(getEnergy=True).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole) == 1

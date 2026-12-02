@@ -126,3 +126,30 @@ def test_module_logger_configuration_is_not_replaced():
         assert logger.level == logging.WARNING
     finally:
         logger.removeHandler(handler)
+
+
+def test_energy_report_counts_shared_force_group_once(tmp_path):
+    sim = simulation(tmp_path)
+    sim.force_field_manager.add_harmonic_trap(kr=2., group=1)
+    sim.force_field_manager.add_flat_bottom_harmonic(k=2., r0=0., group=1)
+    try:
+        setup(sim, save_energy=True, energy_report_interval=1)
+        sim.run(1)
+        sim.close()
+        header, row = (tmp_path / "same_energy_report.txt").read_text().splitlines()[:2]
+        assert len(row.split()) == 6
+        assert "HarmonicTrap" in header and "FlatBottomHarmonic" in header
+        assert float(row.split()[-1]) == pytest.approx(float(row.split()[4]), abs=1e-4)
+    finally:
+        sim.close()
+
+
+def test_installation_smoke_preserves_existing_output(tmp_path, monkeypatch):
+    from chromdyn.check_install import _run_minimal_simulation
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "output" / "test_forcefield.txt"
+    path.parent.mkdir()
+    path.write_text("existing result")
+    _run_minimal_simulation()
+    assert path.read_text() == "existing result"

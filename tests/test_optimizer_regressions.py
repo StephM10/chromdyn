@@ -77,3 +77,22 @@ def test_unknown_optimization_method_is_rejected(tmp_path):
     opt = EnergyLandscapeOptimizer(method="gd", save_dir=str(tmp_path / "ok"))
     with pytest.raises(ValueError, match="Unsupported optimization method"):
         opt.set_opt_method("bogus")
+
+
+def test_switch_to_incompatible_moments_requires_explicit_restart(tmp_path):
+    opt = EnergyLandscapeOptimizer(method="gd", save_dir=tmp_path)
+    opt.phi_exp = np.eye(2)
+    opt.init_optimization_params()
+    opt.update_step(np.ones((2, 2)), np.eye(2))
+    with pytest.raises(ValueError, match="new optimizer"):
+        opt.set_opt_method("adam")
+    assert opt.method == "gd"
+
+
+def test_switch_before_first_update_initializes_missing_moments(tmp_path):
+    opt = EnergyLandscapeOptimizer(method="gd", save_dir=tmp_path)
+    opt.phi_exp = np.eye(2)
+    opt.init_optimization_params()
+    opt.set_opt_method("adam")
+    assert set(opt.opt_params) == {"m_dw", "v_dw"}
+    assert np.isfinite(opt.update_step(np.ones((2, 2)), np.eye(2))).all()

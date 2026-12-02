@@ -133,14 +133,12 @@ class config_generator:
         Returns:
             path (np.ndarray): Array of shape (num_steps, 3) with 3D walk positions.
         """
-        directions = [
-            np.array([step_size, 0, 0]),
-            np.array([-step_size, 0, 0]),
-            np.array([0, step_size, 0]),
-            np.array([0, -step_size, 0]),
-            np.array([0, 0, step_size]),
-            np.array([0, 0, -step_size]),
-        ]
+        # Track integer lattice sites so fractional spacings cannot create
+        # distinct floating-point keys for the same site.
+        if not np.isfinite(step_size) or step_size <= 0:
+            raise ValueError("Self-avoiding walk step_size must be finite and positive")
+        directions = ((1, 0, 0), (-1, 0, 0), (0, 1, 0),
+                      (0, -1, 0), (0, 0, 1), (0, 0, -1))
 
         for attempt in range(1, self.max_restarts + 1):
             position = np.array([0, 0, 0])
@@ -169,7 +167,7 @@ class config_generator:
                 path.append(position.copy())
 
             if success:
-                path = np.array(path)
+                path = np.asarray(path) * step_size
                 msg = f"3D SAW created after {attempt} attempt(s). Position shape: {path.shape}"
                 return path, msg
         raise RuntimeError(

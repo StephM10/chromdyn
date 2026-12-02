@@ -399,7 +399,7 @@ class ChromatinDynamics:
         self.logger.info("-" * 120)
         self.logger.info(
             f"{'Index':<6} {'Force Class':<30} {'Force Name':<20} {'Group':<8} "
-            f"{'Particles':<12} {'Bonds':<12} {'Exclusions':<12} {'P.E./Particle':<20}"
+            f"{'Particles':<12} {'Bonds':<12} {'Exclusions':<12} {'Group P.E./Particle':<20}"
         )
         self.logger.info("-" * 120)
 

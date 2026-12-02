@@ -6,7 +6,6 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-import h5py
 import numpy as np
 import pytest
 
@@ -372,3 +371,17 @@ def test_active_integrator_manager_logs_set_activity(caplog, name):
         IntegratorManager(logger=test_logger, integrator=name)
     assert ".set_activity(" in caplog.text
     assert ".set_active_params(" not in caplog.text
+
+
+@pytest.mark.parametrize("method", ["legacy", "vectorized"])
+def test_serial_writhe_handles_empty_curves_without_spawning(monkeypatch, method):
+    from chromdyn import traj_utils
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A single-worker or empty trajectory should run in process")
+    monkeypatch.setattr(traj_utils, "Pool", unexpected)
+    assert Analyzer.compute_writhe_trajectory(np.empty((0, 4, 3)), method=method) == []
+    square = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]])
+    assert Analyzer.compute_writhe_trajectory(np.stack([square, square]), processes=1, method=method) == [0., 0.]
+    assert Analyzer.compute_writhe_single_curve(np.empty((0, 3)), method=method) == 0.
+    assert Analyzer.compute_writhe_between_curves(np.empty((0, 3)), np.ones((4, 3)), method=method) == 0.

@@ -22,7 +22,7 @@ def test_invalid_constructor_parameters_are_rejected(precompute, parameters):
 @pytest.mark.parametrize("precompute", [False, True])
 def test_invalid_activity_update_preserves_existing_state(precompute):
     it = ActiveBrownianIntegrator(temperature=0, precompute_coefficients=precompute)
-    ctx = _context(it, 2)
+    _context_owner = _context(it, 2)  # Keep OpenMM's per-DOF state alive.
     it.set_activity([1.0, 2.0], [0.1, 0.2])
     before = {name: np.asarray(it.getPerDofVariableByName(name)) for name in ("t_corr", "F_act")}
     for amplitudes, times in [([float("nan"), 2.0], [0.3, 0.4]), ([1.0, 2.0], [0, 0.2]), ([1.0], [0.1, 0.2])]:
@@ -109,7 +109,7 @@ def test_changed_activity_has_correct_one_step_ou_variance(setter):
     n = 16384
     it = ActiveBrownianIntegrator(temperature=0, timestep=0.003)
     it.setRandomNumberSeed({"activity": 301, "by_name": 302, "by_index": 303}[setter])
-    ctx = _context(it, n)
+    _context_owner = _context(it, n)  # Keep the integrator bound while stepping.
     amplitudes = np.repeat([1.0, 3.0, 0.5, 6.0], n//4)
     taus = np.repeat([0.03, 0.1, 1.0, 100.0], n//4)
     if setter == "activity":

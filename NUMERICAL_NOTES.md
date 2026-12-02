@@ -49,6 +49,11 @@ Hi-C excludes self contacts on all backends. PBC multiprocessing includes every
 selected frame and weights each partition by its actual frame count. CUDA
 unavailability routes nonperiodic calculations to the CPU streaming reader.
 
+With topology, Hi-C normalization fixes first neighbors along each ordered chain
+to 1 and calibrates the mean of unique within-chain second neighbors to `p2`.
+A recorded end-to-end bond closes a ring. Interchain contacts retain their
+normalized values. [Topology sources and the six-bead example](UPDATE_REPORT_2026-12-02.md#多链-hi-c-归一化)
+
 ## Lengths and PDB export
 
 CNDB coordinates are retained as recorded. Contact cutoffs and other analysis
@@ -143,3 +148,16 @@ Package discovery includes only `chromdyn` and its subpackages. CI validates the
 wheel with `scripts/check_wheel_contents.py`, rejecting local experiments or
 build directories. Build from a clean source tree: stale `build/lib` contents
 from an older discovery configuration can otherwise survive a local rebuild.
+
+
+## Analysis array backend and oscillatory trap group
+
+Analysis methods (`Analyzer` and `Trajectory`, and `HiCManager`) resolve their
+NumPy/CuPy compute backend through `chromdyn._backend.resolve_array_backend`,
+accepting `'auto'`, `'cpu'`, `'gpu'`, and `'cuda'` (case-insensitive) and
+checking `cupy.cuda.runtime.getDeviceCount() > 0` with safe CPU fallback when no
+CUDA device or driver is available. OpenMM simulation execution remains managed
+separately by `PlatformManager`.
+
+`ForceFieldManager.apply_oscillatory_tweezer` now defaults to force group `10`
+to avoid sharing default group `8` with `constrain_monomer_pos`.

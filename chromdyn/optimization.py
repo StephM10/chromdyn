@@ -12,7 +12,11 @@ from pathlib import Path
 from .hic_utils import HiCManager
 
 class EnergyLandscapeOptimizer:
-    VALID_METHODS = frozenset({"adam", "nadam", "rmsprop", "adagrad", "gd", "sgd"})
+    _MOMENTS = {
+        "adam": ("m_dw", "v_dw"), "nadam": ("m_dw", "v_dw"),
+        "rmsprop": ("v_dw",), "adagrad": ("G_dw",), "gd": (), "sgd": (),
+    }
+    VALID_METHODS = frozenset(_MOMENTS)
 
     @classmethod
     def _validate_method(cls, method: str) -> str:
@@ -169,16 +173,7 @@ class EnergyLandscapeOptimizer:
 
     def init_optimization_params(self) -> None:
         """Initializes optimization parameters for different optimizers."""
-        self.opt_params = {}
-        shape = self.phi_exp.shape
-
-        if self.method in {"adam", "nadam"}:
-            self.opt_params["m_dw"] = np.zeros(shape)
-            self.opt_params["v_dw"] = np.zeros(shape)
-        elif self.method == "rmsprop":
-            self.opt_params["v_dw"] = np.zeros(shape)
-        elif self.method == "adagrad":
-            self.opt_params["G_dw"] = np.zeros(shape)
+        self.opt_params = {name: np.zeros(self.phi_exp.shape) for name in self._MOMENTS[self.method]}
 
     def update_step(self, grad: np.ndarray, lambda_t: np.ndarray) -> np.ndarray:
         """Performs an optimization step based on the selected method, updating the learning rate if a scheduler is used."""
@@ -252,7 +247,13 @@ class EnergyLandscapeOptimizer:
         return gt
 
     def set_opt_method(self, method: str) -> None:
-        self.method = self._validate_method(method)
+        method = self._validate_method(method)
+        if self.opt_params is not None and not set(self._MOMENTS[method]).issubset(self.opt_params):
+            if self.t == 1 and self.phi_exp is not None and not self.opt_params:
+                self.opt_params = {name: np.zeros(self.phi_exp.shape) for name in self._MOMENTS[method]}
+            else:
+                raise ValueError(f"{method} requires missing moments. Start a new optimizer or load its checkpoint.")
+        self.method = method
 
     def get_updated_params(
         self, lambda_t: np.ndarray, phi_sim: np.ndarray

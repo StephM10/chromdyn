@@ -2,7 +2,7 @@
 *A Python library for chromosome dynamics simulation and analysis with options to integrate Hi-C data.*
 
 The original simulation framework was developed by [Sumitabha Brahmachari](https://github.com/s-brahmachari/chromdyn).
-Leren Wang's development extensions are maintained on [`StephM10/chromdyn:update_v_0.2`](https://github.com/StephM10/chromdyn/tree/update_v_0.2) and extend the analysis, periodic workflows, reporting, and active-dynamics tools.
+Leren Wang's maintained fork extends the analysis, periodic workflows, reporting, and active-dynamics tools. [StephM10/chromdyn main](https://github.com/StephM10/chromdyn/tree/main)
 
 ## Maintained extensions
 
@@ -16,7 +16,15 @@ Leren Wang's development extensions are maintained on [`StephM10/chromdyn:update
 
 See [Contribution history](CONTRIBUTIONS.md) for the original-main baseline, the v0.2 migration, and commit-level attribution. Features listed here are code capabilities; performance and scientific conclusions require measurements for the chosen model and parameters.
 
-## Latest update: numerical reliability and scalable analysis
+## Maintenance reports
+
+The 2 December 2026 update uses chain topology to correct Hi-C normalization and
+persistence length. It also preserves distance precision in Hi-C calculations,
+reports one energy column per force group, and reduces full CNDB read time from
+1.509 s to 1.068 s and peak process memory from 1,052 MiB to 682 MiB on the
+20,000-frame benchmark. The update report includes a usage example and a reader
+flowchart.
+[Update report](UPDATE_REPORT_2026-12-02.md) · [Maintenance review](MAINTENANCE_REVIEW_2026-12-02.md) · [Short Rust plan](RUST_PERFORMANCE_PLAN.md)
 
 The [24 November 2026 update report](UPDATE_REPORT_2026-11-24.md) explains the
 corrected forces, frame selection, periodic distances, Hi-C weighting, and Nadam
@@ -51,13 +59,13 @@ For visualization and regression tests, install the test extra:
 pip install -e ".[test]"
 ```
 
-To use Leren's maintained development branch, clone it explicitly before installation:
+To install Leren's maintained fork, clone its main branch before installation.
 
 ```bash
-git clone --branch update_v_0.2 https://github.com/StephM10/chromdyn.git
+git clone --branch main https://github.com/StephM10/chromdyn.git
 ```
 
-The versions on PyPI, upstream main, and the maintained development branch may differ.
+The versions on PyPI, upstream main, and fork main may differ.
 
 ## Verify Installation
 

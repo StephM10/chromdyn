@@ -46,3 +46,21 @@ def test_invalid_trap_parameters_do_not_register_a_force(parameters):
         sim.force_field_manager.apply_oscillatory_tweezer(**kwargs)
     assert sim.system.getNumForces() == 0
     assert "OscillatoryTweezer" not in sim.force_field_manager.forceDict
+
+
+def test_oscillatory_tweezer_defaults_to_separate_force_group_from_pos_constraint():
+    generator = TopologyGenerator()
+    generator.gen_top([2])
+    sim = ChromatinDynamics(
+        generator.topology, platform_name="Reference",
+        write_logs=False, console_stream=False,
+    )
+    sim.force_field_manager.constrain_monomer_pos(0, pos=(0.0, 0.0, 0.0))
+    sim.force_field_manager.apply_oscillatory_tweezer(
+        1, k_ot=2.0, A=0.5, omega=1.0, pos=(1.0, 0.0, 0.0),
+    )
+    pos_group = sim.force_field_manager.forceDict["PosConstraint"].getForceGroup()
+    tweezer_group = sim.force_field_manager.forceDict["OscillatoryTweezer"].getForceGroup()
+    assert pos_group == 8
+    assert tweezer_group == 10
+    assert tweezer_group != pos_group

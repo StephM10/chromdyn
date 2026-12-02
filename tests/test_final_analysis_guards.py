@@ -68,3 +68,41 @@ def test_writhe_rejects_nonfinite_coordinates(bad, method, entry):
             Analyzer.compute_writhe_trajectory(
                 np.array([corrupt]), processes=1, method=method
             )
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_tangent_box_forms_agree_and_reject_tilt(device):
+    if device == "gpu":
+        _require_gpu()
+    lengths = np.array([10., 12., 20.])
+    pos = np.array([[[9, 11, 0], [0, 11, 0], [0, 0, 0], [1, 0, 0]]])
+    for box in (lengths, np.diag(lengths), np.diag(lengths)[None]):
+        result = Analyzer.compute_tangent_correlation(pos, max_s=2, device=device, box_vectors=box)
+        np.testing.assert_allclose(result["tangent_corr"], [1., 0., 1.], atol=1e-12)
+        assert result["mean_bond_length"] == pytest.approx(1.)
+    tilted = np.diag(lengths)
+    tilted[1, 0] = 3.
+    with pytest.raises(ValueError, match="orthorhombic"):
+        Analyzer.compute_tangent_correlation(pos, device=device, box_vectors=tilted)
+    np.testing.assert_array_equal(Analyzer.wrap_coordinates([[-1, -1, -1]], lengths.tolist()), [[9, 11, 19]])
+    with pytest.raises(ValueError, match="orthorhombic"):
+        Analyzer.wrap_coordinates(pos, tilted)
+
+
+def test_single_bond_tangent_has_only_zero_lag():
+    result = Analyzer.compute_tangent_correlation(np.array([[0., 0, 0], [2., 0, 0]]), device="cpu")
+    np.testing.assert_array_equal(result["tangent_corr"], [1.])
+    assert result["mean_bond_length"] == 2.
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_float32_vacf_long_lag_matches_direct_dot(device):
+    if device == "gpu":
+        _require_gpu()
+    rng = np.random.default_rng(36)
+    v = rng.normal(size=(10007, 2, 3)).astype(np.float32)
+    result = Analyzer.calculate_vacf(v, np.array(["A", "A"]), platform=device)
+    ref = v.astype(np.float64)
+    for lag in (0, 1, 10000, 10006):
+        expected = np.sum(ref[:len(v)-lag] * ref[lag:], axis=2).mean()
+        assert result["general"][lag] == pytest.approx(expected, rel=1e-12, abs=2e-12)

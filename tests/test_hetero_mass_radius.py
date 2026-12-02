@@ -1,5 +1,4 @@
 import numpy as np
-from pathlib import Path
 from chromdyn.topology import TopologyGenerator
 from chromdyn.chromatin_dynamics import ChromatinDynamics
 

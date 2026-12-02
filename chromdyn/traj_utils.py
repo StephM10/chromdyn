@@ -17,20 +17,16 @@ import h5py
 import os
 import openmm.unit as unit
 from openmm.app import Topology, Element
-import warnings
 from collections import defaultdict
 from itertools import combinations_with_replacement
+from ._backend import (
+    CUPY_AVAILABLE,
+    cp,
+    free_cupy_memory_pool,
+    resolve_array_backend,
+)
 
 logger = logging.getLogger(__name__)
-
-# for GPU acceleration
-try:
-    import cupy as cp
-
-    CUPY_AVAILABLE = True
-except ImportError:
-    CUPY_AVAILABLE = False
-    cp = None
 
 
 class Analyzer:
@@ -221,6 +217,8 @@ class Analyzer:
         coords = np.asarray(coords)
         if not np.all(np.isfinite(coords)):
             raise ValueError("Writhe coordinates must be finite")
+        if np.issubdtype(coords.dtype, np.integer):
+            coords = coords.astype(np.float64)
         return coords
 
     @classmethod
@@ -230,6 +228,8 @@ class Analyzer:
         closed: bool = True,
     ) -> float:
         N = len(coords)
+        if N == 0:
+            return 0.0
         if closed:
             coords = np.vstack((coords, coords[0]))  # Close the loop
         n_seg = N if closed else max(N - 1, 0)
@@ -299,6 +299,8 @@ class Analyzer:
         curve2: np.ndarray,
     ) -> float:
         N, M = len(curve1), len(curve2)
+        if not N or not M:
+            return 0.0
         curve1_closed = np.vstack([curve1, curve1[0]])
         curve2_closed = np.vstack([curve2, curve2[0]])
 
@@ -389,12 +391,14 @@ class Analyzer:
         trajectory = cls._finite_writhe_coordinates(trajectory)
         if processes is None:
             processes = max(cpu_count() - 1, 1)
-
-        with Pool(processes) as pool:
-            args = [(frame, closed, method) for frame in trajectory]
-            results = pool.starmap(cls.compute_writhe_single_curve, args)
-
-        return results
+        if not isinstance(processes, (int, np.integer)) or processes < 1:
+            raise ValueError("processes must be a positive integer")
+        workers = min(processes, len(trajectory))
+        if workers <= 1:
+            return [cls.compute_writhe_single_curve(frame, closed, method) for frame in trajectory]
+        with Pool(workers) as pool:
+            return pool.starmap(cls.compute_writhe_single_curve,
+                                ((frame, closed, method) for frame in trajectory))
 
     @staticmethod
     def compute_RG(
@@ -577,11 +581,13 @@ class Analyzer:
             )
 
         # ---- Select compute backend ----
-        use_gpu = (device.lower() == 'gpu')
-        if use_gpu and not CUPY_AVAILABLE:
-            logger.warning("CuPy not available. Falling back to CPU.")
-            use_gpu = False
-        xp = cp if use_gpu else np
+        use_gpu, xp = resolve_array_backend(
+            device,
+            cupy_available=CUPY_AVAILABLE,
+            cupy_module=cp,
+            logger=logger,
+            warn_on_fallback=False,
+        )
 
         # Transfer to device
         positions_d = xp.asarray(positions)
@@ -592,21 +598,13 @@ class Analyzer:
 
         # ---- Apply Minimum Image Convention (MIC) if box provided ----
         if box_vectors is not None:
-            box_d = xp.asarray(box_vectors)
-            if box_d.ndim == 3:
-                # (T, 3, 3) -> diagonal -> (T, 1, 3)
-                box_diag = xp.diagonal(box_d, axis1=1, axis2=2)[:, xp.newaxis, :]
-            elif box_d.ndim == 1:
-                # (3,) -> (1, 1, 3)
-                box_diag = box_d[xp.newaxis, xp.newaxis, :]
-            elif box_d.ndim == 2 and box_d.shape == (3, 3):
-                # (3, 3) -> (1, 1, 3)
-                box_diag = xp.diagonal(box_d)[:, xp.newaxis, :]
-            else:
-                raise ValueError("box_vectors must be (3,), (3, 3), or (T, 3, 3)")
-            
-            # MIC: delta = delta - box_diag * round(delta / box_diag)
-            all_bond_vectors -= box_diag * xp.round(all_bond_vectors / box_diag)
+            lengths = _orthorhombic_lengths(box_vectors)
+            if lengths.ndim == 2:
+                if len(lengths) != len(positions):
+                    raise ValueError("Supply one periodic box per frame")
+                lengths = lengths[:, None, :]
+            box = xp.asarray(lengths)
+            all_bond_vectors = all_bond_vectors - box * xp.rint(all_bond_vectors / box)
 
         all_bond_lengths = xp.linalg.norm(
             all_bond_vectors, axis=-1, keepdims=True
@@ -639,27 +637,23 @@ class Analyzer:
         # Lower bound (fit):   need at least this many s-values for a
         #   reliable exponential fit of ln C(s).
         NOISE_FRAC = 0.5
-        MIN_FIT_POINTS = 10
         GLOBAL_CAP = 200  # absolute cap for computational cost
 
         max_s_from_noise = max(1, int(n_bonds * NOISE_FRAC))
 
         if max_s is None:
-            max_s = min(max_s_from_noise, GLOBAL_CAP)
+            max_s = min(max_s_from_noise, GLOBAL_CAP, n_bonds - 1)
         else:
             # User-specified: only apply the hard physical limit
             max_s = min(max_s, n_bonds - 1)
 
-        # Can we meet the fit-quality requirement?
-        fit_reliable = (max_s >= MIN_FIT_POINTS)
-
         if max_s < 1:
             # Not enough bonds to compute any correlation
-            mean_bl = float(xp.mean(bond_lengths_sel))
+            mean_bl = float(xp.mean(bond_lengths_sel)) if bond_lengths_sel.size else np.nan
             if use_gpu:
                 del positions_d, all_bond_vectors, all_bond_lengths
                 del safe_lengths, all_unit_tangents, unit_tangents, bond_lengths_sel
-                cp.get_default_memory_pool().free_all_blocks()
+                free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
             return {
                 'tangent_corr': np.array([1.0]),
                 'contour_length': np.array([0.0]),
@@ -690,12 +684,18 @@ class Analyzer:
             del positions_d, all_bond_vectors, all_bond_lengths
             del safe_lengths, all_unit_tangents, unit_tangents
             del bond_lengths_sel, tangent_corr_d
-            cp.get_default_memory_pool().free_all_blocks()
+            free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
         else:
             tangent_corr = np.asarray(tangent_corr_d)
 
-        # ---- Fit persistent length via log-linear regression (CPU) ----
-        # C(s) = exp(-s * b / Lp)  =>  ln C(s) = -(b / Lp) * s
+        return Analyzer._summarize_tangent_correlation(tangent_corr, mean_bond_length)
+
+    @staticmethod
+    def _summarize_tangent_correlation(tangent_corr, mean_bond_length):
+        # C(s) = exp(-s * b / Lp). Use the same fit checks for single and pooled curves.
+        max_s = len(tangent_corr) - 1
+        MIN_FIT_POINTS = 10
+        fit_reliable = max_s >= MIN_FIT_POINTS
         s_vals = np.arange(max_s + 1)
         contour_length = s_vals * mean_bond_length
 
@@ -757,15 +757,7 @@ class Analyzer:
         Returns:
             positions_wrapped: Coordinates within [0, box_length]
         """
-        # Handle cubic box usually stored as [Lx, Ly, Lz] or diagonals of 3x3
-        if box_vectors.shape == (3, 3):
-            box_diag = np.diag(box_vectors)
-        else:
-            box_diag = np.array(box_vectors)
-
-        # Modulo operation handles the wrapping
-        # positions % box_diag ensures result is in [0, L)
-        return positions % box_diag
+        return np.asarray(positions) % _orthorhombic_lengths(box_vectors)
 
     # =========================================================================
     # Public Interface: VACF
@@ -860,24 +852,15 @@ class Analyzer:
     # =========================================================================
     @staticmethod
     def _check_platform(platform: str) -> bool:
-        """Returns True if GPU should be used, False otherwise."""
-        if platform.upper() == "CUDA" or platform.upper() == "GPU":
-            if not CUPY_AVAILABLE:
-                warnings.warn(
-                    "CUDA requested but CuPy not installed. Falling back to CPU."
-                )
-                return False
-            return True
-        elif platform.upper() == "CPU":
-            return False
-        else:  # 'auto'
-            if CUPY_AVAILABLE:
-                try:
-                    if cp.cuda.runtime.getDeviceCount() > 0:
-                        return True
-                except Exception:
-                    pass
-            return False
+        """Return True if CuPy/CUDA should be used, False otherwise."""
+        use_gpu, _ = resolve_array_backend(
+            platform,
+            cupy_available=CUPY_AVAILABLE,
+            cupy_module=cp,
+            logger=logger,
+            warn_on_fallback=True,
+        )
+        return use_gpu
 
     # =========================================================================
     # Unified Backend Implementation: VACF (CPU / GPU)
@@ -941,7 +924,10 @@ class Analyzer:
             for utype in np.unique(bead_types_arr)
         }
 
-        sampled_vels = xp.asarray(velocities[::sampling_step])
+        # Single-precision FFT roundoff accumulates over the trajectory, while
+        # the last lag has only one contributing pair.
+        dtype = np.result_type(velocities.dtype, np.float64)
+        sampled_vels = xp.asarray(velocities[::sampling_step], dtype=dtype)
         N = sampled_vels.shape[0]
         if N == 0:
             vacf_all_beads = xp.empty((sampled_vels.shape[1], 0), dtype=xp.float64)
@@ -971,8 +957,7 @@ class Analyzer:
         if use_gpu:
             results = {k: cp.asnumpy(v) for k, v in results_xp.items()}
             del sampled_vels, vacf_all_beads, results_xp
-            if hasattr(cp, "get_default_memory_pool"):
-                cp.get_default_memory_pool().free_all_blocks()
+            free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
             return results
         return results_xp
 
@@ -1026,13 +1011,10 @@ class Analyzer:
         type_ids = type_ids.ravel().astype(np.int32)
         type_strs = [str(t) for t in unique_types]
         n_types = len(type_strs)
-        type_pairs = sorted(
-            {
-                "-".join(sorted((type_strs[a], type_strs[b])))
-                for a in range(n_types)
-                for b in range(a, n_types)
-            }
-        )
+        type_pairs = sorted("-".join(sorted((type_strs[a], type_strs[b])))
+                            for a in range(n_types) for b in range(a, n_types))
+        if len(set(type_pairs)) != len(type_pairs):
+            raise ValueError("Type labels produce ambiguous pair names joined with '-'")
         n_pairs = len(type_pairs)
         pair_to_id = {key: idx for idx, key in enumerate(type_pairs)}
         pair_lut = np.empty((n_types, n_types), dtype=np.int32)
@@ -1112,8 +1094,7 @@ class Analyzer:
             pair_corr_np = cp.asnumpy(pair_corr)
             pair_counts_np = cp.asnumpy(pair_counts)
             del bins_xp, type_ids_xp, pair_lut_xp, pair_corr, pair_counts
-            if hasattr(cp, "get_default_memory_pool"):
-                cp.get_default_memory_pool().free_all_blocks()
+            free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
         else:
             pair_corr_np = pair_corr
             pair_counts_np = pair_counts
@@ -1270,8 +1251,8 @@ class Analyzer:
         finally:
             if use_gpu:
                 del den_xp, zero_pad
-                if free_gpu_pool and hasattr(cp, "get_default_memory_pool"):
-                    cp.get_default_memory_pool().free_all_blocks()
+                if free_gpu_pool:
+                    free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
 
         return msd_result
 
@@ -1311,9 +1292,6 @@ class Analyzer:
                 f"Expected positions shape (n_frames, n_beads, 3), got {positions.shape}"
             )
 
-        platform = platform.lower()
-        if platform not in ["auto", "cpu", "gpu"]:
-            raise ValueError("Platform must be 'auto', 'cpu', or 'gpu'.")
         if not isinstance(sampling_step, int) or sampling_step < 1:
             raise ValueError("sampling_step must be a positive integer.")
 
@@ -1368,10 +1346,6 @@ class Analyzer:
         if not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer.")
 
-        platform = platform.lower()
-        if platform not in ["auto", "cpu", "gpu"]:
-            raise ValueError("Platform must be 'auto', 'cpu', or 'gpu'.")
-
         use_gpu = Analyzer._check_platform(platform)
 
         positions_sliced = positions[::sampling_step, :, :]
@@ -1422,8 +1396,8 @@ class Analyzer:
 
                 del msd_batch
         finally:
-            if use_gpu and hasattr(cp, "get_default_memory_pool"):
-                cp.get_default_memory_pool().free_all_blocks()
+            if use_gpu:
+                free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
 
         type_msd = {
             label: type_sum / type_counts[label]
@@ -1534,10 +1508,13 @@ class Analyzer:
         n_frames, n_beads, n_dims = coords_sliced.shape
         
         # Select backend
-        use_gpu = device.lower() == 'gpu' and CUPY_AVAILABLE
-        if device.lower() == 'gpu' and not CUPY_AVAILABLE:
-            logger.warning("GPU requested but CuPy is not available. Falling back to CPU.")
-        xp = cp if use_gpu else np
+        use_gpu, xp = resolve_array_backend(
+            device,
+            cupy_available=CUPY_AVAILABLE,
+            cupy_module=cp,
+            logger=logger,
+            warn_on_fallback=False,
+        )
 
         # Handle Center Coordinate
         if center is None:
@@ -1604,8 +1581,8 @@ class Analyzer:
                 if use_gpu:
                     del batch_coords, centered_batch, dist_batch
         finally:
-            if use_gpu and hasattr(cp, "get_default_memory_pool"):
-                cp.get_default_memory_pool().free_all_blocks()
+            if use_gpu:
+                free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
 
         # --- 3. Final Consolidation ---
         final_distributions = {}
@@ -1632,10 +1609,13 @@ class Analyzer:
             raise ValueError(f"coords_trajectory is empty after slicing with sampling_rate={sampling_rate}")
 
         n_frames, n_beads, _ = coords_sliced.shape
-        use_gpu = device.lower() == 'gpu' and CUPY_AVAILABLE
-        if device.lower() == 'gpu' and not CUPY_AVAILABLE:
-            logger.warning("GPU requested but CuPy is not available. Falling back to CPU.")
-        xp = cp if use_gpu else np
+        use_gpu, xp = resolve_array_backend(
+            device,
+            cupy_available=CUPY_AVAILABLE,
+            cupy_module=cp,
+            logger=logger,
+            warn_on_fallback=False,
+        )
 
         if len(bead_types) != n_beads:
             raise ValueError(
@@ -1695,8 +1675,8 @@ class Analyzer:
                 if use_gpu:
                     del batch_coords, com_batch, centered_batch, dist_batch
         finally:
-            if use_gpu and hasattr(cp, "get_default_memory_pool"):
-                cp.get_default_memory_pool().free_all_blocks()
+            if use_gpu:
+                free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
 
         # --- 3. Final Consolidation ---
         final_distributions = {}
@@ -1721,6 +1701,10 @@ def _sorted_frame_keys(h5_file):
 def _orthorhombic_lengths(boxes):
     """Validate the box convention shared by trajectory and Hi-C MIC paths."""
     boxes = np.asarray(boxes, dtype=float)
+    if boxes.shape == (3,):
+        if np.any(boxes <= 0) or not np.all(np.isfinite(boxes)):
+            raise ValueError("Orthorhombic box lengths must be finite and positive")
+        return boxes
     if boxes.shape[-2:] != (3, 3) or not np.all(np.isfinite(boxes)):
         raise ValueError("Box vectors must be finite 3x3 matrices")
     lengths = np.diagonal(boxes, axis1=-2, axis2=-1)
@@ -1792,76 +1776,56 @@ class Trajectory:
         """
         Loads cndb file, including types, topology, and PBC box vectors.
         """
-        self.filename = filename
-        if not os.path.exists(filename):
-            raise FileNotFoundError(f"File not found: {filename}")
+        handle = h5py.File(filename, "r")
+        try:
+            keys = _sorted_frame_keys(handle)
+            n_beads = 0
+            types = []
+            topology = None
+            boxes = None
+            if keys:
+                first = handle[keys[0]]
+                if first.ndim != 2 or first.shape[1] != 3:
+                    raise ValueError(f"CNDB frame {keys[0]} must have shape (beads, 3)")
+                n_beads = first.shape[0]
+                if "types" in handle:
+                    raw = handle["types"]
+                    if raw.shape != (n_beads,):
+                        raise ValueError("CNDB types must have one label per bead")
+                    types = [t.decode("utf-8") if isinstance(t, bytes) else t for t in raw[...]]
+                else:
+                    logger.warning("'types' dataset not found. Assuming uniform bead types.")
+                    types = ["U"] * n_beads
+                topology = self._load_topology_from_h5(handle, types if "types" in handle else None)
+                if topology is not None and topology.getNumAtoms() != n_beads:
+                    raise ValueError("Embedded CNDB topology must have one atom per bead")
+                if "box" in first.attrs:
+                    boxes = np.empty((len(keys), 3, 3))
+                    boxes[0] = first.attrs["box"]
+                    for i, key in enumerate(keys[1:], start=1):
+                        boxes[i] = handle[key].attrs.get("box", boxes[i - 1])
+            by_type = defaultdict(list)
+            for i, label in enumerate(types):
+                by_type[label].append(i)
+        except BaseException:
+            handle.close()
+            raise
 
         self.close()
-        self.cndb = h5py.File(filename, "r")
-
-        # Sort frame keys
-        self.frame_keys = _sorted_frame_keys(self.cndb)
-        frame_keys = self.frame_keys
-        self.n_frames = len(frame_keys)
-
-        if self.n_frames == 0:
-            logger.warning("No frames found in file.")
-            return self
-
-        # --- 1. Load Bead Number ---
-        first_frame_data = self.cndb[frame_keys[0]]
-        self.n_beads = first_frame_data.shape[0]
-
-        # --- 2. Load Types ---
-        if "types" in self.cndb:
-            raw_types = self.cndb["types"]
-            self.chrom_seq = [
-                t.decode("utf-8") if isinstance(t, bytes) else t for t in raw_types
-            ]
-        else:
-            logger.warning("'types' dataset not found. Assuming uniform bead types.")
-            self.chrom_seq = ["U"] * self.n_beads
-
-        self.unique_chrom_seq = set(self.chrom_seq)
-        self.dict_chrom_seq = {
-            tt: [i for i, e in enumerate(self.chrom_seq) if e == tt]
-            for tt in self.unique_chrom_seq
-        }
-
-        # --- 3. Load Native Topology ---
-        self.topology = None
-        if "topology" in self.cndb:
-            try:
-                self.topology = self._load_topology_from_h5(self.cndb)
-            except Exception as e:
-                logger.warning(f"Failed to load topology data from HDF5: {e}")
-
-        # --- 4. Load Box Vectors ---
-        if "box" in first_frame_data.attrs:
-            self.box_vectors = np.zeros((self.n_frames, 3, 3))
-            for i, key in enumerate(frame_keys):
-                if "box" in self.cndb[key].attrs:
-                    self.box_vectors[i] = self.cndb[key].attrs["box"]
-                elif i > 0:
-                    self.box_vectors[i] = self.box_vectors[i - 1]
-        else:
-            self.box_vectors = None
-
-        logger.info(f"Loaded {self.filename}: {self.n_frames} frames, {self.n_beads} beads.")
-        if self.topology:
-            logger.info(
-                f"Topology loaded: {self.topology.getNumAtoms()} atoms, {self.topology.getNumBonds()} bonds"
-            )
-        if self.box_vectors is not None:
-            logger.info(f"Box vectors loaded. Shape: {self.box_vectors.shape}")
-
+        self.cndb = handle
+        self.filename = filename
+        self.frame_keys, self.n_frames, self.n_beads = keys, len(keys), n_beads
+        self.chrom_seq = types
+        self.unique_chrom_seq, self.dict_chrom_seq = set(by_type), dict(by_type)
+        self.topology, self.box_vectors = topology, boxes
+        logger.info("Loaded %s: %d frames, %d beads.", filename, len(keys), n_beads)
         return self
 
     def xyz(
         self,
-        frames=[0, None, 1],
+        frames=(0, None, 1),
         bead_selection=None,
-        xyz_cols=[0, 1, 2],
+        xyz_cols=(0, 1, 2),
         frame_batch_size: Optional[int] = None,
         dtype=None,
         storage: str = "memory",
@@ -1874,9 +1838,11 @@ class Trajectory:
             frames: [start, end, step] ordinal positions in numerically sorted frames.
             bead_selection: Optional bead indices to retrieve.
             xyz_cols: Coordinate columns to retrieve.
-            frame_batch_size: Optional number of frames to materialize per read
-                batch. The final return value remains a single array.
+            frame_batch_size: Optional upper bound on frames read together. The
+                reader now fills the final array one frame at a time in all modes.
             dtype: Optional output dtype, e.g. np.float32 to reduce memory.
+                By default, use the common dtype of the selected frames. For
+                disk-backed output, specifying a dtype skips the metadata pass.
             storage: 'memory' for a normal ndarray or 'memmap' for a disk-backed
                 array.
             memmap_path: Required output path when storage='memmap'.
@@ -1887,49 +1853,58 @@ class Trajectory:
         storage = storage.lower()
         if storage not in {"memory", "memmap"}:
             raise ValueError("storage must be 'memory' or 'memmap'.")
-        if frame_batch_size is not None and frame_batch_size < 1:
+        if frame_batch_size is not None and (
+            not isinstance(frame_batch_size, (int, np.integer)) or frame_batch_size < 1
+        ):
             raise ValueError("frame_batch_size must be a positive integer.")
-
-        if bead_selection is None:
-            selection = np.arange(self.n_beads)
-        else:
-            selection = np.array(bead_selection)
-
-        frame_indices = self._frame_positions(frames)
-        if not frame_indices:
-            return np.empty((0, len(selection), len(xyz_cols)), dtype=dtype)
-
-        first_frame = np.array(self.cndb[self.frame_keys[frame_indices[0]]])
-        first_selected = np.take(
-            np.take(first_frame, selection, axis=0), xyz_cols, axis=1
-        )
-        if dtype is not None:
-            first_selected = first_selected.astype(dtype, copy=False)
-
-        out_shape = (len(frame_indices),) + first_selected.shape
-        out_dtype = first_selected.dtype
-
         if storage == "memmap":
             if memmap_path is None:
                 raise ValueError("memmap_path is required when storage='memmap'.")
-            output = np.memmap(memmap_path, dtype=out_dtype, mode="w+", shape=out_shape)
-        elif frame_batch_size is not None or dtype is not None:
-            output = np.empty(out_shape, dtype=out_dtype)
+            if os.path.exists(memmap_path) and os.path.samefile(memmap_path, self.filename):
+                raise ValueError("memmap_path must differ from the source CNDB file")
+
+        indices = self._frame_positions(frames)
+        selection = None if bead_selection is None else np.asarray(bead_selection)
+        columns = tuple(xyz_cols)
+        count = self.n_beads if selection is None else len(selection)
+        shape = (len(indices), count, len(columns))
+        if not len(indices):
+            return np.empty(shape, dtype=dtype)
+        if selection is not None and not count:
+            selection = np.empty(0, dtype=np.intp)
+
+        def read_frame(i):
+            key = self.frame_keys[i]
+            frame = self.cndb[key][...]
+            if frame.shape != (self.n_beads, 3):
+                raise ValueError(f"CNDB frame {key} has inconsistent coordinate shape {frame.shape}")
+            if selection is not None:
+                frame = np.take(frame, selection, axis=0)
+            if columns != (0, 1, 2):
+                frame = np.take(frame, columns, axis=1)
+            return frame
+
+        first = read_frame(indices[0])
+        out_dtype = first.dtype if dtype is None else dtype
+        if storage == "memmap":
+            if dtype is None:
+                # A memory map needs its final element size before any writes.
+                for i in indices[1:]:
+                    out_dtype = np.promote_types(out_dtype, self.cndb[self.frame_keys[i]].dtype)
+            output = np.memmap(memmap_path, dtype=out_dtype, mode="w+", shape=shape)
         else:
-            return np.array([
-                np.take(np.take(self.cndb[self.frame_keys[i]][...], selection, axis=0), xyz_cols, axis=1)
-                for i in frame_indices
-            ])
-
-        batch_size = frame_batch_size or len(frame_indices)
-        for batch_start in range(0, len(frame_indices), batch_size):
-            batch_indices = frame_indices[batch_start:batch_start + batch_size]
-            for j, i in enumerate(batch_indices):
-                frame_data = self.cndb[self.frame_keys[i]][...]
-                output[batch_start + j] = np.take(
-                    np.take(frame_data, selection, axis=0), xyz_cols, axis=1
-                )
-
+            output = np.empty(shape, dtype=out_dtype)
+        output[0] = first
+        for offset, i in enumerate(indices[1:], start=1):
+            frame = read_frame(i)
+            if dtype is None and storage == "memory" and frame.dtype != output.dtype:
+                # Match np.stack's promotion on mixed-precision files.
+                promoted = np.result_type(output.dtype, frame.dtype)
+                if promoted != output.dtype:
+                    wider = np.empty(shape, dtype=promoted)
+                    wider[:offset] = output[:offset]
+                    output = wider
+            output[offset] = frame
         if isinstance(output, np.memmap):
             output.flush()
         return output
@@ -1953,7 +1928,7 @@ class Trajectory:
         self.close()
 
     @staticmethod
-    def _load_topology_from_h5(h5_file):
+    def _load_topology_from_h5(h5_file, labels=None):
         """
         Reconstructs an OpenMM Topology object from HDF5 datasets.
         """
@@ -1979,8 +1954,11 @@ class Trajectory:
         res_objs = {}
         atom_objs = []
         for i, atom_data in enumerate(atoms_arr):
-            name = atom_data["name"].decode("utf-8")
-            elem_sym = atom_data["element"].decode("utf-8")
+            # Old fixed-width fields could split a UTF-8 character. The separate
+            # types dataset contains the full label even in those files.
+            name = atom_data["name"].decode("utf-8", errors="replace")
+            elem_sym = (str(labels[i]) if labels is not None
+                        else atom_data["element"].decode("utf-8", errors="replace"))
             res_idx = atom_data["res_idx"]
             chain_idx = atom_data["chain_idx"]
 
@@ -1995,8 +1973,10 @@ class Trajectory:
             # create Atom
             try:
                 elem_obj = Element.getBySymbol(elem_sym)
+                if elem_obj.symbol != elem_sym:
+                    elem_obj = elem_sym
             except KeyError:
-                elem_obj = None
+                elem_obj = elem_sym
             atom_objs.append(new_top.addAtom(name, elem_obj, res_objs[res_idx]))
 
         # 3. create Bonds
@@ -2059,50 +2039,18 @@ class Trajectory:
                 f"number of beads in trajectory ({all_positions.shape[1]})"
             )
 
-        # 2. Initialize result dictionary
-        results = {}
+        def rg(positions):
+            result = Analyzer.compute_RG(positions, return_components=get_components)
+            if get_components:
+                total, components = result
+                return {"total": total, "components": components}
+            return result
 
-        # 3. Calculate 'general' Rg (all beads)
-        # Forward the get_components flag to the static method
-        results["general"] = Analyzer.compute_RG(
-            all_positions, return_components=get_components
-        )
-
-        # 4. Check if system is Heterogeneous
+        results = {"general": rg(all_positions)}
         unique_types = np.unique(bead_types)
-
-        # If type count is greater than 1, calculate by type
         if len(unique_types) > 1:
-            for t_type in unique_types:
-                # Create Boolean Mask
-                mask = bead_types == t_type
-
-                # Slice positions: [all frames, filtered beads, xyz]
-                subset_positions = all_positions[:, mask, :]
-
-                # Ensure type name is string format as key
-                key_name = str(t_type)
-
-                # 5. Calculate Rg for this type
-                # The return type of Analyzer.compute_RG depends on get_components
-                rg_data = Analyzer.compute_RG(
-                    subset_positions, return_components=get_components
-                )
-
-                # If get_components is True, rg_data is a tuple (total, xyz)
-                # We can store it as a sub-dictionary for better readability
-                if get_components:
-                    total_rg, xyz_rg = rg_data
-                    results[key_name] = {"total": total_rg, "components": xyz_rg}
-                    # Also update "general" to a dict format for structure consistency
-                    if key_name == str(
-                        unique_types[0]
-                    ):  # Only need to format "general" once
-                        gen_total, gen_xyz = results["general"]
-                        results["general"] = {"total": gen_total, "components": gen_xyz}
-                else:
-                    results[key_name] = rg_data
-
+            for label in unique_types:
+                results[str(label)] = rg(all_positions[:, bead_types == label, :])
         return results
 
     def compute_persistent_length_type(
@@ -2232,208 +2180,64 @@ class Trajectory:
                 f"number of beads in trajectory ({n_beads})"
             )
 
-        # ============================================================
-        # 2. 'general' — whole chain
-        # ============================================================
-        results = {}
-        results['general'] = Analyzer.compute_tangent_correlation(
-            all_positions,
-            max_s=max_bond_sep,
-            device=device,
-            box_vectors=box_to_use,
-        )
+        if boundary_mode not in {"segment", "exclude_boundary", "include_boundary"}:
+            raise ValueError(f"Unknown boundary_mode {boundary_mode!r}")
+        chain_lengths = [length for _, length in self.chain_info] if self.topology is not None else [n_beads]
+        if sum(chain_lengths) != n_beads:
+            raise ValueError("Topology particle count must match trajectory")
+        ends = np.cumsum([0, *chain_lengths])
+        chains = list(zip(ends[:-1], ends[1:]))
 
-        # ============================================================
-        # 3. Per-type computation
-        # ============================================================
-        unique_types = np.unique(bead_types)
-
-        if len(unique_types) <= 1:
-            # Homogeneous chain — nothing extra to compute
-            return results
-
-        for t_type in unique_types:
-            key_name = str(t_type)
-
-            # --- Determine bond indices for this type ---
-            segments = self._find_contiguous_segments(bead_types, t_type)
-
-            # Convert bead-level segments to bond-level index lists
-            bond_index_lists = []
-            for seg_start, seg_end in segments:
-                # Bonds in this segment: indices [seg_start, seg_end - 2]
-                # (bond i connects bead i to bead i+1)
-                seg_n_beads = seg_end - seg_start
-                if seg_n_beads < 2:
-                    continue  # need at least 2 beads for 1 bond
-
-                b_start = seg_start
-                b_end = seg_end - 1  # exclusive, bond indices
-
-                # --- Apply boundary_mode trimming ---
-                if boundary_mode == 'exclude_boundary':
-                    # Trim first bond if not at chain start
-                    if seg_start > 0:
-                        b_start += 1
-                    # Trim last bond if not at chain end
-                    if seg_end < n_beads:
-                        b_end -= 1
-                elif boundary_mode == 'include_boundary':
-                    # Extend to include bonds at boundaries (one endpoint matches)
-                    # Left boundary: bond (seg_start - 1) if exists
-                    if seg_start > 0:
-                        b_start -= 1
-                    # Right boundary: bond (seg_end - 1) if exists and < n_beads - 1
-                    if seg_end < n_beads:
-                        b_end += 1
-                elif boundary_mode != 'segment':
-                    raise ValueError(
-                        f"Unknown boundary_mode '{boundary_mode}'. "
-                        f"Choose from 'segment', 'exclude_boundary', 'include_boundary'."
+        def pooled(segments):
+            curves = []
+            for start, stop in segments:
+                bonds = stop - start - 1
+                if bonds > 0:
+                    result = Analyzer.compute_tangent_correlation(
+                        all_positions[:, start:stop], max_s=max_bond_sep,
+                        device=device, box_vectors=box_to_use,
                     )
-
-                if b_end > b_start:
-                    bond_index_lists.append(np.arange(b_start, b_end))
-
-            if not bond_index_lists:
-                # No valid segments for this type
-                results[key_name] = {
-                    'tangent_corr': np.array([1.0]),
-                    'contour_length': np.array([0.0]),
-                    'mean_bond_length': np.nan,
-                    'fit_reliable': False,
-                    'fit_details': "No valid segments.",
+                    curves.append((bonds, result))
+            if not curves:
+                return {
+                    "tangent_corr": np.array([1.0]), "contour_length": np.array([0.0]),
+                    "mean_bond_length": np.nan, "fit_reliable": False,
+                    "fit_details": "No sufficiently long segments.",
                     **Analyzer._empty_persistent_length_fit(),
                 }
-                continue
+            if len(curves) == 1:
+                return curves[0][1]
+            size = max(len(r["tangent_corr"]) for _, r in curves)
+            sums, counts = np.zeros(size), np.zeros(size, dtype=int)
+            for bonds, result in curves:
+                corr = result["tangent_corr"]
+                pairs = bonds - np.arange(len(corr))
+                sums[:len(corr)] += corr * pairs
+                counts[:len(corr)] += pairs
+            mean_length = sum(n * r["mean_bond_length"] for n, r in curves) / counts[0]
+            result = Analyzer._summarize_tangent_correlation(sums / counts, mean_length)
+            if result["fit_reliable"] and not all(r["fit_reliable"] for _, r in curves):
+                result.update(fit_reliable=False, fit_details="Some individual segments were unreliable.")
+            return result
 
-            # --- Compute tangent correlation per segment, then aggregate ---
-            # Strategy: for each contiguous segment, compute C(s) using the
-            #           static method with bond_indices, then weight-average
-            #           across segments by the number of contributing pairs.
-            #
-            # Segment skip criterion:
-            #   A segment with n_bonds bonds yields max_s = n_bonds * 0.5.
-            #   For fit_reliable, we need max_s >= MIN_FIT_POINTS (=10).
-            #   Therefore: n_bonds >= 2 * MIN_FIT_POINTS (=20).
-            #   Shorter segments are skipped to avoid unreliable Lp.
-            MIN_SEG_BONDS = 20  # = 2 * MIN_FIT_POINTS used in Analyzer
-            seg_results = []
-            seg_weights = []  # weight = number of bonds in segment
-
-            for bond_idx in bond_index_lists:
-                seg_len = len(bond_idx)
-                if seg_len < MIN_SEG_BONDS:
-                    continue  # too short for both noise and fit constraints
-
-                seg_res = Analyzer.compute_tangent_correlation(
-                    all_positions,
-                    max_s=max_bond_sep,
-                    bond_indices=bond_idx,
-                    device=device,
-                    box_vectors=box_to_use,
-                )
-                seg_results.append(seg_res)
-                seg_weights.append(seg_len)
-
-            if not seg_results:
-                results[key_name] = {
-                    'tangent_corr': np.array([1.0]),
-                    'contour_length': np.array([0.0]),
-                    'mean_bond_length': np.nan,
-                    'fit_reliable': False,
-                    'fit_details': "All segments too short.",
-                    **Analyzer._empty_persistent_length_fit(),
-                }
-                continue
-
-            # Weighted average of tangent correlation across segments
-            # Pad shorter C(s) arrays with NaN, then do weighted nanmean
-            max_len = max(len(r['tangent_corr']) for r in seg_results)
-            weights_arr = np.array(seg_weights, dtype=float)
-
-            combined_corr = np.full((len(seg_results), max_len), np.nan)
-            for idx, r in enumerate(seg_results):
-                L = len(r['tangent_corr'])
-                combined_corr[idx, :L] = r['tangent_corr']
-
-            # Weighted nanmean along axis 0
-            # For each s, average only over segments that have a value
-            avg_corr = np.zeros(max_len)
-            for s_idx in range(max_len):
-                valid_mask = ~np.isnan(combined_corr[:, s_idx])
-                if np.any(valid_mask):
-                    w = weights_arr[valid_mask]
-                    avg_corr[s_idx] = np.average(
-                        combined_corr[valid_mask, s_idx], weights=w
-                    )
-                else:
-                    avg_corr[s_idx] = np.nan
-
-            # Weighted-average mean bond length
-            mean_bl = np.average(
-                [r['mean_bond_length'] for r in seg_results],
-                weights=weights_arr,
-            )
-
-            # Re-fit Lp from the aggregated C(s)
-            s_vals = np.arange(max_len)
-            contour_length = s_vals * mean_bl
-
-            # Assess reliability based on aggregated correlation
-            MIN_FIT_POINTS = 10
-            fit_reliable = (max_len - 1 >= MIN_FIT_POINTS) # max_len is max_s + 1
-            fit_details = ""
-            if not fit_reliable:
-                fit_details = f"Aggregated max_s={max_len - 1} < {MIN_FIT_POINTS}. "
-
-            if max_len > 1 and avg_corr[1] <= 0:
-                fit_reliable = False
-                fit_details += (
-                    "C(1) <= 0: Chain exhibits local anti-correlation or strong "
-                    "flexibility. WLC model is inapplicable."
-                )
-
-            fit_result = Analyzer._fit_persistent_length_from_corr(
-                avg_corr,
-                mean_bond_length=mean_bl,
-                min_fit_points=MIN_FIT_POINTS,
-            )
-
-            if fit_result['fit_n_points'] < 2:
-                if fit_reliable:
-                    fit_reliable = False
-                    fit_details += "Not enough positive C(s) data points for fitting."
-            elif not np.isfinite(fit_result['Lp']):
-                if fit_reliable:
-                    fit_reliable = False
-                    fit_details += "Persistent length fit produced a non-finite result."
-            elif fit_result['fit_slope'] >= 0:
-                if fit_reliable:
-                    fit_reliable = False
-                    fit_details += "Non-decaying correlation (slope >= 0)."
-            elif fit_reliable and fit_result['r_squared'] < 0.8:
-                fit_reliable = False
-                fit_details += f"Poor exponential fit (R^2 = {fit_result['r_squared']:.2f})."
-
-            # Aggregated fit_reliable: also check if any individual segment failed to be reliable
-            all_reliable = all(r['fit_reliable'] for r in seg_results)
-            if fit_reliable and not all_reliable:
-                fit_reliable = False
-                fit_details += "Some individual segments were unreliable."
-
-            if fit_reliable and not fit_details:
-                fit_details = "Fit is reliable."
-
-            results[key_name] = {
-                'tangent_corr': avg_corr,
-                'contour_length': contour_length,
-                'mean_bond_length': mean_bl,
-                'fit_reliable': fit_reliable,
-                'fit_details': fit_details.strip(),
-                **fit_result,
-            }
-
+        results = {"general": pooled(chains)}
+        labels = np.unique(bead_types)
+        if len(labels) > 1:
+            for label in labels:
+                segments = []
+                for lo, hi in chains:
+                    for start, stop in self._find_contiguous_segments(bead_types[lo:hi], label):
+                        if stop - start < 2:
+                            continue
+                        start, stop = lo + start, lo + stop
+                        if boundary_mode == "exclude_boundary":
+                            start, stop = start + int(start > lo), stop - int(stop < hi)
+                        elif boundary_mode == "include_boundary":
+                            start, stop = max(lo, start - 1), min(hi, stop + 1)
+                        # Preserve the established minimum for type-specific fits.
+                        if stop - start - 1 >= 20:
+                            segments.append((start, stop))
+                results[str(label)] = pooled(segments)
         return results
 
     @staticmethod
@@ -2471,7 +2275,7 @@ class Trajectory:
             segments.append((start, len(mask)))
         return segments
 
-    def xyz_wrapped(self, frames=[0, None, 1], bead_selection=None, xyz_cols=[0, 1, 2]):
+    def xyz_wrapped(self, frames=(0, None, 1), bead_selection=None, xyz_cols=(0, 1, 2)):
         """
         Get the *WRAPPED* coordinates (inside the simulation box) for selected beads.
 
@@ -2546,8 +2350,13 @@ class Trajectory:
         is also used for rings (no shortest-ring-distance convention is implied).
         """
         frames = [start_frame, end_frame, sampling_step]
-        if device.lower() not in {"cpu", "gpu"}:
-            raise ValueError("device must be 'cpu' or 'gpu'")
+        _, xp = resolve_array_backend(
+            device,
+            cupy_available=CUPY_AVAILABLE,
+            cupy_module=cp,
+            logger=logger,
+            warn_on_fallback=False,
+        )
         if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         xyz = self.xyz(frames=frames)
@@ -2576,7 +2385,6 @@ class Trajectory:
             return {}
         i = np.concatenate([pair[0] for pair in pairs])
         j = np.concatenate([pair[1] for pair in pairs])
-        xp = cp if device.lower() == 'gpu' and CUPY_AVAILABLE else np
         return self._calc_distances_worker(xyz, bead_types, i, j, batch_size, boxes, xp)
 
     @staticmethod
@@ -2589,7 +2397,10 @@ class Trajectory:
             if t1 != t2:
                 mask |= ((bead_types[i] == t2) & (bead_types[j] == t1))
             if np.any(mask):
-                masks[f"{t1}-{t2}"] = xp.asarray(mask)
+                key = f"{t1}-{t2}"
+                if key in masks:
+                    raise ValueError(f"Type labels produce ambiguous pair name {key!r}")
+                masks[key] = xp.asarray(mask)
         results = {key: [] for key in masks}
         idx_i, idx_j = xp.asarray(i), xp.asarray(j)
         for start in range(0, len(xyz), batch_size):
@@ -2612,9 +2423,9 @@ def load_trajectory(traj_instance, filename):
 
 
 def get_xyz(
-    traj_instance, frames=[0, None, 1], bead_selection=None, xyz_cols=[0, 1, 2]
+    traj_instance, frames=(0, None, 1), bead_selection=None, xyz_cols=(0, 1, 2)
 ):
-    return traj_instance.get_xyz(frames, bead_selection, xyz_cols)
+    return traj_instance.xyz(frames, bead_selection, xyz_cols)
 
 
 def close_trajectory(traj_instance):

@@ -1,5 +1,7 @@
 # Correctness, numerical stability, and scalable analysis update (2026-11-24)
 
+The following update covers topology-aware Hi-C normalization and the revised CNDB reader. [2 December update report](UPDATE_REPORT_2026-12-02.md)
+
 This update strengthens the simulation and trajectory-analysis workflows maintained
 in the StephM10 fork of chromdyn. It corrects cases that could silently change
 physical forces, frame selection, periodic distances, contact probabilities, or

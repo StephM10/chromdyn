@@ -19,6 +19,7 @@ from .utilities import LogManager
 from pathlib import Path
 from typing import Union, Optional, Tuple
 from .traj_utils import Analyzer
+from .topology import _atom_type_label
 
 
 class SaveStructure:
@@ -42,32 +43,16 @@ class SaveStructure:
         self.savestep: int = 0
         self.is_paused: bool = False
 
-        if self.mode == "cndb":
-            if os.path.exists(self.filename):
-                backup_name: str = self.filename + ".bkp"
-                if os.path.exists(backup_name):
-                    os.remove(backup_name)
-                os.rename(self.filename, backup_name)
-
-            self.saveFile: h5py.File = h5py.File(self.filename, "w")
-
-        # Initialize static datasets
-        self._save_types()
-        self._save_full_topology()
-
-    def _save_types(self):
-        """Extracts atom types (from element) and saves as a dataset."""
-        type_list = []
-        for atom in self.topology.atoms():
-            # Use element symbol as type if it's an Element object, else use string directly
-            t_str = (
-                atom.element if isinstance(atom.element, str) else atom.element.symbol
-            )
-            type_list.append(t_str)
-
-        # Save as variable-length string dataset
-        dt = h5py.special_dtype(vlen=str)
-        self.saveFile.create_dataset("types", data=np.array(type_list, dtype=dt))
+        if os.path.exists(self.filename):
+            os.replace(self.filename, self.filename + ".bkp")
+        self.saveFile = h5py.File(self.filename, "w")
+        try:
+            labels = [_atom_type_label(atom) for atom in self.topology.atoms()]
+            self.saveFile.create_dataset("types", data=labels, dtype=h5py.string_dtype("utf-8"))
+            self._save_full_topology()
+        except BaseException:
+            self.saveFile.close()
+            raise
 
     def _save_full_topology(self):
         """
@@ -77,11 +62,7 @@ class SaveStructure:
             del self.saveFile["topology"]
         top_grp = self.saveFile.create_group("topology")
 
-        # 1. extract atom data
-        # use structured array (Structured Array) to store
-        atom_dtype = np.dtype(
-            [("name", "S20"), ("element", "S5"), ("res_idx", "i4"), ("chain_idx", "i4")]
-        )
+        # Keep fixed-width compound fields readable by older CNDB consumers.
 
         chain_list = list(self.topology.chains())
         res_list = list(self.topology.residues())
@@ -90,12 +71,7 @@ class SaveStructure:
 
         atoms_data = []
         for atom in self.topology.atoms():
-            if atom.element is None:
-                elem = "X"
-            elif hasattr(atom.element, "symbol"):
-                elem = atom.element.symbol  # This is an Element object
-            else:
-                elem = str(atom.element)
+            elem = _atom_type_label(atom)
             atoms_data.append(
                 (
                     atom.name.encode("utf-8"),
@@ -104,6 +80,10 @@ class SaveStructure:
                     chain_to_idx[atom.residue.chain],
                 )
             )
+        name_width = max(20, max((len(row[0]) for row in atoms_data), default=0))
+        type_width = max(5, max((len(row[1]) for row in atoms_data), default=0))
+        atom_dtype = [("name", f"S{name_width}"), ("element", f"S{type_width}"),
+                      ("res_idx", "i4"), ("chain_idx", "i4")]
         top_grp.create_dataset("atoms", data=np.array(atoms_data, dtype=atom_dtype))
 
         # 2. extract bond data
@@ -304,11 +284,14 @@ class EnergyReporter:
             f"{'Step':<10} {'Temperature':<12} {'RG':<10} {'K.E./particle':<15} {'P.E./particle':<15}"
         )
         if self.report_force_grp:
+            names = {}
             for i, force in enumerate(system.getForces()):
                 group = force.getForceGroup()
-                force_name = self.ff_man.force_name_map.get(i, "Unnamed")
-                force_name_w_grp = f"{force_name}({group})"
-                self.saveFile.write(f"{force_name_w_grp:<20}")
+                names.setdefault(group, []).append(self.ff_man.force_name_map.get(i, "Unnamed"))
+            self._reported_groups = tuple(names)
+            for group, members in names.items():
+                label = f"{'+'.join(members)}({group})"
+                self.saveFile.write(f" {label:<19}")
         self.saveFile.write("\n")
         self.saveFile.flush()
 
@@ -378,14 +361,13 @@ class EnergyReporter:
             )
 
             if self.report_force_grp:
-                for i, force in enumerate(system.getForces()):
-                    group: int = force.getForceGroup()
+                for group in self._reported_groups:
                     state_grp = context.getState(getEnergy=True, groups={group})
                     pot_energy: float = state_grp.getPotentialEnergy().value_in_unit(
                         unit.kilojoules_per_mole
                     )
                     pe_grp_per_particle: float = pot_energy / num_particles
-                    self.saveFile.write(f"{pe_grp_per_particle:<20.4f}")
+                    self.saveFile.write(f" {pe_grp_per_particle:<19.4f}")
 
             self.saveFile.write("\n")
             self.saveFile.flush()
@@ -531,7 +513,7 @@ class ForceFieldReporter:
                 import numpy as np
                 mass_arr = np.array(mass_data)
                 if len(np.unique(mass_arr)) > 1:
-                    fh.write(f"  particle_mass (Da): Heterogeneous array\n")
+                    fh.write("  particle_mass (Da): Heterogeneous array\n")
                     fh.write(f"  full_mass_array   : {mass_arr.tolist()}\n")
                 else:
                     fh.write(f"  particle_mass (Da): {mass_arr[0]}\n")

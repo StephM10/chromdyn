@@ -139,3 +139,180 @@ def test_empty_frame_selection_returns_empty_distribution(tmp_path):
         )
     finally:
         t.close()
+
+
+def test_public_get_xyz_and_mixed_precision_selection(tmp_path):
+    from chromdyn.traj_utils import get_xyz
+
+    path = tmp_path / "mixed.cndb"
+    frames = []
+    with h5py.File(path, "w") as f:
+        for i, dtype in enumerate([np.float32, np.float64]):
+            frame = np.arange(9, dtype=dtype).reshape(3, 3) + i * 1e-9
+            f[str(i)] = frame
+            frames.append(frame)
+    traj = Trajectory(path)
+    try:
+        expected = np.stack(frames)[:, [2, 0, 2]][:, :, [2, 0]]
+        actual = get_xyz(traj, bead_selection=[2, 0, 2], xyz_cols=[2, 0])
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.dtype == np.float64
+        mapped = traj.xyz(bead_selection=[2, 0, 2], xyz_cols=[2, 0],
+                          storage="memmap", memmap_path=tmp_path / "mixed.bin")
+        assert isinstance(mapped, np.memmap)
+        assert mapped.dtype == expected.dtype
+        np.testing.assert_array_equal(mapped, expected)
+        narrow = traj.xyz(frames=(0, 1, 1), storage="memmap", memmap_path=tmp_path / "first.bin")
+        assert narrow.dtype == np.float32
+    finally:
+        traj.close()
+
+
+def test_reload_is_atomic_and_empty_metadata_is_reset(tmp_path):
+    source = tmp_path / "valid.cndb"
+    empty = tmp_path / "empty.cndb"
+    corrupt = tmp_path / "bad.cndb"
+    write_cndb(source, [0], box=np.eye(3))
+    with h5py.File(empty, "w"):
+        pass
+    with h5py.File(corrupt, "w") as f:
+        f["0"] = np.ones((2, 3))
+        f["types"] = np.array([b"wrong-count"])
+    traj = Trajectory(source)
+    try:
+        with pytest.raises(ValueError, match="types"):
+            traj.load(corrupt)
+        assert traj.filename == source
+        assert traj.xyz().shape == (1, 2, 3)
+        with h5py.File(corrupt, "r+"):
+            pass
+        traj.load(empty)
+        assert (traj.n_frames, traj.n_beads, traj.frame_keys) == (0, 0, [])
+        assert traj.chrom_seq == [] and not traj.dict_chrom_seq
+        assert traj.box_vectors is None and traj.topology is None
+        assert traj.xyz().shape == (0, 0, 3)
+    finally:
+        traj.close()
+
+
+def test_memmap_cannot_overwrite_source_cndb(tmp_path):
+    path = tmp_path / "input.cndb"
+    write_cndb(path, [0])
+    traj = Trajectory(path)
+    try:
+        with pytest.raises(ValueError, match="CNDB"):
+            traj.xyz(storage="memmap", memmap_path=path)
+    finally:
+        traj.close()
+    with h5py.File(path) as f:
+        assert f["0"].shape == (2, 3)
+
+
+def test_persistence_counts_real_pairs_within_chains():
+    gen = TopologyGenerator()
+    types = np.array(["A"]*25 + ["B"]*22 + ["B"]*25 + ["A"]*22)
+    gen.gen_top([47, 47], types=types.tolist())
+    traj = Trajectory()
+    traj.topology = gen.topology
+    first = np.arange(47)
+    second = 1000. + np.arange(47) % 2
+    pos = np.zeros((1, 94, 3))
+    pos[0, :, 0] = np.r_[first, second]
+    result = traj.compute_persistent_length_type(custom_types=types, positions=pos,
+                                                device="cpu", max_bond_sep=3)
+    for key in ("general", "A", "B"):
+        expected = []
+        for lag in range(4):
+            pairs = []
+            for start in (0, 47):
+                bonds = np.diff(pos[0, start:start+47, 0])
+                labels = types[start:start+47]
+                for i in range(len(bonds)-lag):
+                    if key == "general" or np.all(labels[i:i+lag+2] == key):
+                        pairs.append(bonds[i] * bonds[i+lag])
+            expected.append(np.mean(pairs))
+        assert result[key]["mean_bond_length"] == 1
+        np.testing.assert_allclose(result[key]["tangent_corr"], expected, atol=1e-12)
+
+
+def test_rg_components_have_same_structure_for_one_type(tmp_path):
+    path = tmp_path / "uniform.cndb"
+    write_cndb(path, [0, 1])
+    traj = Trajectory(path)
+    try:
+        result = traj.compute_rg_type(get_components=True)["general"]
+        np.testing.assert_allclose(result["total"], [0.5, 0.5])
+        np.testing.assert_allclose(result["components"], [[0, 0.5, 0]] * 2)
+    finally:
+        traj.close()
+
+
+def test_native_topology_preserves_long_utf8_names_and_labels(tmp_path):
+    from openmm.app import Topology
+    from chromdyn.forcefield import ForceFieldManager
+    from openmm import System
+
+    labels = ["染色质长标签", "B"]
+    topo = Topology()
+    res = topo.addResidue("R", topo.addChain("X"))
+    names = ["bead_" * 4 + "粒子", "beta"]
+    a, b = [topo.addAtom(n, t, res) for n, t in zip(names, labels)]
+    topo.addBond(a, b)
+    path = tmp_path / "roundtrip.cndb"
+    writer = SaveStructure(path, False, topo)
+    try:
+        writer.saveFile["0"] = np.zeros((2, 3))
+    finally:
+        writer.close()
+    traj = Trajectory(path)
+    try:
+        assert traj.chrom_seq == labels
+        assert [atom.name for atom in traj.topology.atoms()] == names
+        system = System()
+        for _ in labels:
+            system.addParticle(1.)
+        fm = ForceFieldManager(traj.topology, system)
+        fm.add_type_to_type_interaction(np.eye(2), type_labels=labels)
+    finally:
+        traj.close()
+
+
+def test_ambiguous_type_pairs_fail_explicitly(tmp_path):
+    from chromdyn.traj_utils import Analyzer
+
+    path = tmp_path / "pairs.cndb"
+    coords = np.zeros((1, 4, 3))
+    write_cndb(path, [0], coords)
+    traj = Trajectory(path)
+    labels = np.array(["A", "B-C", "A-B", "C"])
+    try:
+        with pytest.raises(ValueError, match="ambiguous"):
+            traj.get_distance_distribution_by_separation_and_type(bead_types=labels, device="cpu")
+        with pytest.raises(ValueError, match="ambiguous"):
+            Analyzer.calculate_spatial_vel_corr(coords, coords, labels, dist_range=1., platform="cpu")
+    finally:
+        traj.close()
+
+
+def test_animation_uses_per_bead_marker_sizes_on_first_frame(tmp_path):
+    import matplotlib.pyplot as plt
+    from chromdyn.visualization import visualize_animation
+
+    gen = TopologyGenerator()
+    gen.gen_top([3])
+    path = tmp_path / "markers.cndb"
+    writer = SaveStructure(path, False, gen.topology)
+    try:
+        writer.saveFile["0"] = np.eye(3)
+        writer.saveFile["1"] = np.eye(3) + 1.
+    finally:
+        writer.close()
+    traj = Trajectory(path)
+    try:
+        anim = visualize_animation(traj, r=np.array([.04, .05, .06]))
+        anim._fig.canvas.draw()
+        sizes = np.sort(anim._fig.axes[0].collections[0].get_sizes())
+        np.testing.assert_allclose(sizes / sizes[0], np.array([4, 5, 6])**2 / 16)
+    finally:
+        plt.close("all")
+        traj.close()

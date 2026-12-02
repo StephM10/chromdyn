@@ -20,6 +20,7 @@ from openmm.app import Topology
 import numpy as np
 import pandas as pd
 from .utilities import LogManager
+from .topology import _atom_type_label
 from typing import Optional, Tuple, List, Dict, Union, Any
 
 
@@ -124,12 +125,7 @@ class ForceFieldManager:
         for bond in self.topology.bonds():
             force.addExclusion(bond[0].index, bond[1].index)
 
-    def _isForceDictEqualSystemForces(self) -> bool:
-        forcesInDict = [x.this for x in self.forceDict.values()]
-        forcesInSystem = [x.this for x in self.system.getForces()]
-        return len(forcesInDict) == len(forcesInSystem) and all(
-            f in forcesInSystem for f in forcesInDict
-        )
+
 
     def _getForceIndex(self, forceName: str) -> int:
         target = self.forceDict[forceName]
@@ -153,9 +149,7 @@ class ForceFieldManager:
             self._refresh_force_names()
             context.reinitialize(preserveState=True)
             self.logger.info(f"Removed {forceName} from the system!")
-            assert (
-                self._isForceDictEqualSystemForces()
-            ), "Forces in forceDict should be the same as in the system!"
+
         else:
             self.logger.warning(f"The system does not have force {forceName}!!")
             self.logger.warning(
@@ -660,7 +654,7 @@ class ForceFieldManager:
         self.mu = mu
         self.rc = rc
 
-        type_list = [atom.element for atom in self.topology.atoms()]
+        type_list = [_atom_type_label(atom) for atom in self.topology.atoms()]
         used_types = sorted(set(type_list))
         self.logger.info("-" * 50)
         self.logger.info(
@@ -810,7 +804,7 @@ class ForceFieldManager:
         A: float,
         omega: float,
         pos: Tuple[float, float, float] = (0.0, 0.0, 0.0),
-        group: int = 8,
+        group: int = 10,
     ) -> None:
         """
         Applies a time-dependent oscillatory optical tweezer potential to a particle.

@@ -248,34 +248,15 @@ def visualize(
         logger.error("Topology not found in trajectory.")
         return
 
-    chain_selections = []
-    if hasattr(traj, "topology") and traj.topology is not None:
-        for chain in traj.topology.chains():
-            sel = [atom.index for atom in chain.atoms()]
-            if len(sel) > 0:
-                chain_selections.append(np.array(sel))
-                
+    chain_selections = [np.array([atom.index for atom in chain.atoms()], dtype=int)
+                        for chain in traj.topology.chains()]
+    chain_selections = [indices for indices in chain_selections if len(indices)]
     n_chains = len(chain_selections)
-    bead_counts = [len(sel) for sel in chain_selections]
 
-    # --- 2. Load Coordinates (With Fix) ---
-    polymer_coords_orig = []
     try:
-        for sel in chain_selections:
-            # [CRITICAL FIX]: Convert numpy array 'sel' to list using .tolist()
-            # This prevents "truth value of an array" errors inside traj.xyz
-            sel_list = sel.tolist()
-
-            # xyz returns (n_frames, n_beads, 3), take [0] for single frame
-            data = traj.xyz(
-                frames=[select_frame, select_frame + 1, 1], bead_selection=sel_list
-            )
-
-            if data.shape[0] > 0:
-                polymer_coords_orig.append(np.nan_to_num(data[0]))
-            else:
-                polymer_coords_orig.append(np.array([]))
-
+        frames = traj.xyz(frames=[select_frame, select_frame + 1, 1])
+        polymer_coords_orig = ([np.nan_to_num(frames[0, idx]) for idx in chain_selections]
+                               if len(frames) else [])
     except Exception as e:
         logger.error(f"Error loading coordinates at frame {select_frame}: {e}")
         return
@@ -772,7 +753,7 @@ def visualize_animation(
                 )
 
     # --- 6. Graphics Initialization ---
-    scat = ax.scatter([], [], [], s=s_val, depthshade=True)
+    scat = ax.scatter(*data_all[0].T, s=s_val, depthshade=True)
     scat.set_color(atom_colors)
 
     line_collection = Line3DCollection([], linewidths=1.5, alpha=0.6)
