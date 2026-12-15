@@ -417,7 +417,8 @@ class ForceFieldManager:
         self.register_force(confinement_force, "CylindricalConfinement")
 
     def add_self_avoidance(
-        self, Ecut: float = 4.0, k: float = 5.0, r: float = 1.0, radii: Optional[Union[List[float], np.ndarray]] = None, group: int = 2
+        self, Ecut: float = 4.0, k: float = 5.0, r: float = 1.0, group: int = 2,
+        *, radii: Optional[Union[List[float], np.ndarray]] = None,
     ) -> None:
         """
         Adds soft-core self-avoidance force.
@@ -580,7 +581,10 @@ class ForceFieldManager:
         )
         self.register_force(wca_force, "WCA")
 
-    def add_LJ_repulsion(self, sigma: float = 1.0, radii: Optional[Union[List[float], np.ndarray]] = None, group: int = 6) -> None:
+    def add_LJ_repulsion(
+        self, sigma: float = 1.0, group: int = 6,
+        *, radii: Optional[Union[List[float], np.ndarray]] = None,
+    ) -> None:
         """
         Adds hard-core self-avoidance with a simple repulsive Lennard-Jones potential.
 

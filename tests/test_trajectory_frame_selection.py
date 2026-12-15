@@ -316,3 +316,67 @@ def test_animation_uses_per_bead_marker_sizes_on_first_frame(tmp_path):
     finally:
         plt.close("all")
         traj.close()
+
+
+def test_wrapping_check_uses_only_within_chain_bonds_and_box_scale(tmp_path, caplog):
+    import logging
+
+    gen = TopologyGenerator()
+    gen.gen_top([3, 3])
+    traj = Trajectory()
+    traj.topology = gen.topology
+    traj.box_vectors = np.eye(3)[None] * 100
+    coords = np.zeros((1, 6, 3))
+    coords[0, :, 0] = [0, 12, 24, 80, 81, 82]
+    traj.xyz = lambda frames: coords
+    with caplog.at_level(logging.WARNING, logger="chromdyn.traj_utils"):
+        traj.check_if_wrapped()
+        assert not caplog.records
+        traj.box_vectors = np.eye(3)[None] * 5
+        coords[0, :, 0] = [4.9, .1, .3, 2., 2.2, 2.4]
+        traj.check_if_wrapped()
+        assert "wrapped" in caplog.text.lower()
+
+
+def test_persistence_checks_frame_selection_before_using_periodic_boxes(tmp_path):
+    path = tmp_path / "subset.cndb"
+    xyz = np.zeros((3, 5, 3))
+    xyz[:, :, 0] = np.arange(5)
+    write_cndb(path, [0, 1, 2], xyz, np.eye(3) * 9.)
+    traj = Trajectory(path)
+    try:
+        subset = traj.xyz(frames=[1, None, 1])
+        with pytest.raises(ValueError, match="box_vectors.*frame"):
+            traj.compute_persistent_length_type(positions=subset, device="cpu")
+        result = traj.compute_persistent_length_type(
+            positions=subset, box_vectors=traj.box_vectors[1:], device="cpu")
+        assert result["general"]["mean_bond_length"] == 1.
+    finally:
+        traj.close()
+
+
+@pytest.mark.parametrize("reason", ["missing", "driver"])
+def test_analysis_defaults_fall_back_without_cuda(tmp_path, monkeypatch, reason):
+    from types import SimpleNamespace
+    from chromdyn import traj_utils
+
+    def count():
+        if reason == "driver":
+            raise RuntimeError("no driver")
+        return 0
+
+    fake = SimpleNamespace(cuda=SimpleNamespace(runtime=SimpleNamespace(getDeviceCount=count)))
+    monkeypatch.setattr(traj_utils, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(traj_utils, "cp", fake)
+    xyz = np.zeros((1, 4, 3))
+    xyz[0, :, 0] = np.arange(4)
+    path = tmp_path / "device.cndb"
+    write_cndb(path, [0], xyz)
+    traj = Trajectory(path)
+    try:
+        assert traj_utils.Analyzer.compute_tangent_correlation(xyz)["mean_bond_length"] == 1
+        assert traj.compute_persistent_length_type()["general"]["mean_bond_length"] == 1
+        distances = traj.get_distance_distribution_by_separation_and_type()
+        np.testing.assert_array_equal(distances["A-A"], [1., 1., 1.])
+    finally:
+        traj.close()

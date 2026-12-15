@@ -109,8 +109,14 @@ energies are written to the stability report and raise `FloatingPointError`.
 and force-field outputs. A run with every output disabled creates no output
 directory. Each simulation owns independent logging handlers.
 
-`run(...,report=False)` temporarily detaches all simulation reporters and restores
-the original list on success or failure, preserving prior pause states.
+`run(..., report=False)` temporarily detaches trajectory and energy output and
+restores the original reporter list on success or failure. Both this mode and
+`pause_reporters()` leave stability checks and third-party reporters active.
+`save_forcefield` controls only the setup snapshot. Disable stability checks
+explicitly with `stability_check=False`. Use `force_reinitialize=False` to
+record outliers without resetting velocities. `stability_seed=42` controls
+the velocity reset sequence independently of the integrator's noise.
+
 `run()` returns `None`. `save_reports()` finalizes and detaches owned report files;
 external reporters remain attached and open. `close()` also closes owned log
 handlers. Both finalization methods are safe to call repeatedly.

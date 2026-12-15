@@ -491,7 +491,7 @@ class Analyzer:
         positions: np.ndarray,
         max_s: Optional[int] = None,
         bond_indices: Optional[np.ndarray] = None,
-        device: str = 'gpu',
+        device: str = 'auto',
         box_vectors: Optional[np.ndarray] = None,
     ) -> dict:
         R"""
@@ -530,9 +530,8 @@ class Analyzer:
             are used. This allows computing tangent correlations for a
             *subset* of bonds (e.g., within a contiguous type segment).
             Bond index i corresponds to the vector r_{i+1} - r_i.
-        device : str, default ``'gpu'``
-            Compute backend.  ``'gpu'`` uses CuPy for accelerated
-            bond-vector / dot-product computation (requires CuPy).
+        device : str, default ``'auto'``
+            Auto selects CuPy when a CUDA device is available, otherwise NumPy.
             The final Lp fit is always performed on CPU.
         box_vectors : np.ndarray, optional
             Periodic box vectors to apply Minimum Image Convention (MIC)
@@ -601,7 +600,7 @@ class Analyzer:
             lengths = _orthorhombic_lengths(box_vectors)
             if lengths.ndim == 2:
                 if len(lengths) != len(positions):
-                    raise ValueError("Supply one periodic box per frame")
+                    raise ValueError("Supply box_vectors matching the selected frame count")
                 lengths = lengths[:, None, :]
             box = xp.asarray(lengths)
             all_bond_vectors = all_bond_vectors - box * xp.rint(all_bond_vectors / box)
@@ -2058,7 +2057,7 @@ class Trajectory:
         custom_types: Optional[List] = None,
         max_bond_sep: Optional[int] = None,
         boundary_mode: str = 'segment',
-        device: str = 'gpu',
+        device: str = 'auto',
         use_pbc: bool = True,
         positions: Optional[np.ndarray] = None,
         box_vectors: Optional[np.ndarray] = None,
@@ -2066,9 +2065,10 @@ class Trajectory:
         R"""
         Compute persistent length (Lp) classified by particle type.
 
-        Follows the same pattern as ``compute_rg_type``.  Returns the tangent
-        correlation function C(s) and the fitted Lp for the whole chain
-        (``'general'``) and for each bead-type separately.
+        Compute bonds within each topology chain. At separation s, each
+        segment with B bonds contributes B-s tangent pairs to the pooled
+        correlation when s is within its computed range. Fit Lp after pooling.
+        Without topology the bead sequence is treated as one chain.
 
         Persistent length is extracted from the tangent-tangent correlation:
             C(s) = <û_i · û_{i+s}>  ≈  exp(-s·b / Lp)
@@ -2091,7 +2091,7 @@ class Trajectory:
             When these bounds are incompatible (segment too short), C(s) is
             still computed but ``fit_reliable`` is ``False`` and Lp may be
             unreliable.
-        device : str, default ``'gpu'``
+        device : str, default ``'auto'``
             Compute backend passed to ``Analyzer.compute_tangent_correlation``.
             ``'gpu'`` uses CuPy for acceleration (requires CuPy).
         use_pbc : bool, default ``True``
@@ -2102,8 +2102,9 @@ class Trajectory:
             ``self.xyz()``. Useful for providing concatenated coordinates from
             multiple replicas.
         box_vectors : np.ndarray, optional
-            Pre-loaded box vectors. If ``None``, uses ``self.box_vectors``. Useful
-            when providing concatenated coordinates.
+            A constant orthorhombic box or one box per selected frame.
+            For a subset or permutation, pass boxes in the same order as
+            positions. The default is the full trajectory's box array.
         boundary_mode : str, default ``'segment'``
             How to handle type boundaries when computing per-type Lp.
 
@@ -2166,6 +2167,8 @@ class Trajectory:
 
         source_box = box_vectors if box_vectors is not None else self.box_vectors
         box_to_use = source_box if use_pbc else None
+        if box_to_use is not None and np.ndim(box_to_use) == 3 and len(box_to_use) != len(all_positions):
+            raise ValueError("Supply box_vectors for the selected frames or set use_pbc=False")
 
         if custom_types is not None:
             logger.info("Notice: Using custom-defined bead types for Lp calculation.")
@@ -2182,11 +2185,7 @@ class Trajectory:
 
         if boundary_mode not in {"segment", "exclude_boundary", "include_boundary"}:
             raise ValueError(f"Unknown boundary_mode {boundary_mode!r}")
-        chain_lengths = [length for _, length in self.chain_info] if self.topology is not None else [n_beads]
-        if sum(chain_lengths) != n_beads:
-            raise ValueError("Topology particle count must match trajectory")
-        ends = np.cumsum([0, *chain_lengths])
-        chains = list(zip(ends[:-1], ends[1:]))
+        chains = self._chain_ranges(n_beads)
 
         def pooled(segments):
             curves = []
@@ -2305,31 +2304,27 @@ class Trajectory:
         box_lengths = _orthorhombic_lengths(subset_boxes)[:, np.asarray(xyz_cols)]
         return coords_unwrapped % box_lengths[:, np.newaxis, :]
 
+    def _chain_ranges(self, n_beads):
+        """Return half-open chain ranges in OpenMM topology order."""
+        if self.topology is None:
+            return [(0, n_beads)]
+        if self.topology.getNumAtoms() != n_beads:
+            raise ValueError("Topology particle count must match trajectory")
+        ends = np.cumsum([0] + [length for _, length in self.chain_info])
+        return list(zip(ends[:-1], ends[1:]))
+
     def check_if_wrapped(self):
-        """
-        Check if the trajectory contains breaks due to Periodic Boundary Conditions (PBC).
-        Principle: Calculate distances between adjacent beads. If distances are close to the box size, wrapping has occurred.
-        """
-        # Get coordinates of the first frame (N, 3)
+        """Warn if a bond in the first frame crosses a minimum-image boundary."""
+        if self.box_vectors is None or not len(self.box_vectors):
+            logger.info("Cannot check wrapping without periodic box vectors.")
+            return
         coords = self.xyz(frames=[0, 1, 1])[0]
-
-        # Calculate adjacent bead distances: ||r_{i+1} - r_i||
-        diffs = coords[1:] - coords[:-1]
-        dists = np.linalg.norm(diffs, axis=1)
-
-        logger.info(f"Max bond distance: {np.max(dists):.4f}")
-        logger.info(f"Mean bond distance: {np.mean(dists):.4f}")
-
-        # Assume normal bond length is around 1.0. Large values indicate the trajectory is wrapped.
-        if np.max(dists) > 10.0:  # Threshold set to, e.g., 10 times the bond length
-            logger.warning(
-                "Extremely large bond distance detected! Data appears to be Wrapped."
-            )
-            logger.warning("Direct Rg calculation will be incorrect! Must Unwrap first.")
-        else:
-            logger.info(
-                "Max bond distance is normal. Data appears to be Unwrapped (continuous) or the system has not crossed boundaries."
-            )
+        boxes = np.asarray(self.box_vectors)
+        half_box = _orthorhombic_lengths(boxes[0] if boxes.ndim == 3 else boxes) / 2
+        for lo, hi in self._chain_ranges(len(coords)):
+            if np.any(np.abs(np.diff(coords[lo:hi], axis=0)) > half_box):
+                logger.warning("A bond exceeds half the box along an axis. Data may be wrapped.")
+                return
 
     def get_distance_distribution_by_separation_and_type(
         self, 
@@ -2340,14 +2335,14 @@ class Trajectory:
         sampling_step: int = 1,
         batch_size: int = 1000,
         wrapped: bool = False,
-        device: str = 'gpu'  
+        device: str = 'auto'
     ) -> Dict[str, np.ndarray]:
         """Distances at contour separation s, within each topology chain.
 
         Frame bounds select ordinal positions once. With wrapped=True, distances
         use the minimum image of the selected orthorhombic boxes. Without native
-        topology the particle array is treated as one linear chain; chain order
-        is also used for rings (no shortest-ring-distance convention is implied).
+        topology the particle array is treated as one linear chain. Rings use
+        chain order without the shortest-ring-distance convention.
         """
         frames = [start_frame, end_frame, sampling_step]
         _, xp = resolve_array_backend(
@@ -2374,13 +2369,8 @@ class Trajectory:
             boxes = _orthorhombic_lengths(self.box_vectors[list(self._frame_positions(frames))])
         if not len(xyz):
             return {}
-        if self.topology is None:
-            chains = [np.arange(self.n_beads)]
-        else:
-            if self.topology.getNumAtoms() != self.n_beads:
-                raise ValueError("Topology particle count must match trajectory")
-            chains = [np.array([a.index for a in c.atoms()]) for c in self.topology.chains()]
-        pairs = [(chain[:-s], chain[s:]) for chain in chains if len(chain) > s]
+        pairs = [(np.arange(lo, hi - s), np.arange(lo + s, hi))
+                 for lo, hi in self._chain_ranges(self.n_beads) if hi - lo > s]
         if not pairs:
             return {}
         i = np.concatenate([pair[0] for pair in pairs])
@@ -2434,10 +2424,6 @@ def close_trajectory(traj_instance):
 
 def save_pdb(chrom_dyn_obj, **kwargs):
 
-    if chrom_dyn_obj.output_dir is None:
-        chrom_dyn_obj.logger.warning("Output directory not set. Cannot save PDB.")
-        return
-
     filename = kwargs.get(
         "filename",
         os.path.join(
@@ -2479,6 +2465,7 @@ def save_pdb(chrom_dyn_obj, **kwargs):
     positions = state.getPositions(asNumpy=True).value_in_unit(unit.angstrom)
     topology = chrom_dyn_obj.topology  # OpenMM Topology
 
+    Path(filename).parent.mkdir(parents=True, exist_ok=True)
     with open(filename, "w") as pdb_file:
         pdb_file.write(f"TITLE     {chrom_dyn_obj.name}\n")
         if PBC:

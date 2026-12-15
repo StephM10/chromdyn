@@ -59,13 +59,13 @@ class ChromatinDynamics:
         self.system = System()
         self.num_particles = topology.getNumAtoms()
         
-        # Handle scalar or array-like mass
-        if np.isscalar(mass):
-            self.masses = np.full(self.num_particles, float(mass))
-        else:
-            self.masses = np.asarray(mass, dtype=float)
-            if len(self.masses) != self.num_particles:
-                raise ValueError(f"Length of mass array ({len(self.masses)}) must match num_particles ({self.num_particles})")
+        if unit.is_quantity(mass):
+            mass = mass.value_in_unit(unit.dalton)
+        self.masses = np.asarray(mass, dtype=float)
+        if self.masses.ndim == 0:
+            self.masses = np.full(self.num_particles, self.masses.item())
+        elif self.masses.shape != (self.num_particles,):
+            raise ValueError(f"Expected a scalar mass or one mass per particle ({self.num_particles})")
 
         # Optional: check mass consistency for atom types in topology
         atom_types_dict = {}
@@ -130,6 +130,7 @@ class ChromatinDynamics:
         precompute_coefficients: bool = True,
         store_thermal_kick: bool = False,
         stability_reference_energy: Optional[float] = None,
+        stability_seed: int = 42,
     ) -> None:
         """Sets up the integrator, platform, context, and attaches reporters.
 
@@ -144,6 +145,9 @@ class ChromatinDynamics:
         uses physical drag g directly (g=m*gamma). See NUMERICAL_NOTES.md.
         ``stability_reference_energy`` optionally supplies the positive energy
         per particle (kJ/mol) used by dimensionless stability thresholds.
+        ``stability_seed`` seeds velocity resets only. Use a distinct seed per replica.
+        ``save_forcefield`` controls the parameter file. ``stability_check``
+        controls monitoring during both equilibration and production.
         """
 
         # ---- Periodic boundary conditions (optional) ----
@@ -172,6 +176,11 @@ class ChromatinDynamics:
             precompute_coefficients=precompute_coefficients,
             store_thermal_kick=store_thermal_kick,
         )
+
+        if stability_check:
+            StabilityReporter.validate_reference(
+                self.integrator_manager.integrator, stability_reference_energy
+            )
 
         self.simulation = Simulation(
             self.topology,
@@ -247,6 +256,7 @@ class ChromatinDynamics:
                 potential_threshold=5.0,
                 force_reinitialize=force_reinitialize,
                 reference_energy=stability_reference_energy,
+                seed=stability_seed,
             )
             self.simulation.reporters.append(self.reporters["stability"])
             self.logger.info(f"Stability reporter created: {path}")
@@ -325,8 +335,12 @@ class ChromatinDynamics:
             )[mono_id]
         return ret
 
+    def _output_reporters(self):
+        """Only our trajectory and energy writers participate in output controls."""
+        return [self.reporters[key] for key in ("position", "energy") if key in self.reporters]
+
     def run(self, n_steps: int, verbose: bool = True, report: bool = True) -> None:
-        """Run steps; report=False temporarily detaches all reporters."""
+        """Run steps. report=False suppresses trajectory and energy output only."""
         if not self.simulation:
             raise RuntimeError(
                 "Simulation not initialized. Call simulation_setup() first."
@@ -338,7 +352,8 @@ class ChromatinDynamics:
 
         saved_reporters = self.simulation.reporters
         if not report:
-            self.simulation.reporters = []
+            outputs = self._output_reporters()
+            self.simulation.reporters = [r for r in saved_reporters if r not in outputs]
 
         start = time.perf_counter()
         try:
@@ -360,16 +375,14 @@ class ChromatinDynamics:
             self.logger.info("-" * 60)
 
     def pause_reporters(self) -> None:
-        for name, reporter in self.reporters.items():
-            if hasattr(reporter, "pause"):
-                reporter.pause()
-                self.logger.info(f"Paused reporter: {name}")
+        """Pause trajectory and energy writes while monitoring continues."""
+        for reporter in self._output_reporters():
+            reporter.pause()
 
     def resume_reporters(self) -> None:
-        for name, reporter in self.reporters.items():
-            if hasattr(reporter, "resume"):
-                reporter.resume()
-                self.logger.info(f"Resumed reporter: {name}")
+        """Resume trajectory and energy writes."""
+        for reporter in self._output_reporters():
+            reporter.resume()
 
     def save_reports(self) -> None:
         """Finalize and detach all owned report files; external reporters stay open."""

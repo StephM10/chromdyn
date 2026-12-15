@@ -4,13 +4,22 @@
 The original simulation framework was developed by [Sumitabha Brahmachari](https://github.com/s-brahmachari/chromdyn).
 Leren Wang's maintained fork extends the analysis, periodic workflows, reporting, and active-dynamics tools. [StephM10/chromdyn main](https://github.com/StephM10/chromdyn/tree/main)
 
+## Compatibility notes
+
+- `add_type_to_type_interaction` now defaults to `mu=2.0, rc=2.0`. Pass
+  `mu=5.0, rc=1.5` explicitly to reproduce the previous default potential.
+- `run(report=False)` and `pause_reporters()` suppress trajectory and energy
+  output. Stability checks remain active unless setup uses `stability_check=False`.
+- `method="sgd"` keeps the original full-gradient update. Average all selected
+  production frames at fixed parameters before calling `get_updated_params`.
+
 ## Maintained extensions
 
 - Periodic trajectory metadata, coordinate wrapping, nearest-image contact analysis, and PBC tutorials.
 - Trajectory loading and analysis, including MSD, velocity correlations, type-resolved and mass-weighted radius of gyration, and persistence-length fitting.
 - CPU/GPU analysis paths and batched trajectory/MSD processing where supported.
 - Visualization of periodic structures and particle types, with support for heterogeneous bead sizes.
-- Per-particle masses and radii, force-field parameter reporting, and separate full-gradient and stochastic-gradient optimization paths.
+- Per-particle masses and radii, force-field parameter reporting, and energy stability checks during equilibration.
 - An overdamped active Brownian integrator with independent active-force state, optional cached coefficients, and regression checks.
 - A reusable oscillatory harmonic-trap force API. Local rheology experiment scripts and research outputs are excluded from this update.
 
@@ -81,7 +90,7 @@ From a clean source checkout with the test extra installed:
 python -m pytest -v
 ```
 
-The small numerical tests use OpenMM's CPU Reference platform. CUDA-specific comparisons skip when CUDA is unavailable. CI checks both `main` and `update_v_0.2`.
+The small numerical tests use OpenMM's CPU Reference platform. CUDA-specific comparisons skip when CUDA is unavailable. CI tests pushes to `main` and pull requests targeting it.
 
 See [Numerical conventions and corrected behavior](NUMERICAL_NOTES.md) for friction
 parameters, frame selection, periodic distances, PDB units, Dozat Nadam, and report

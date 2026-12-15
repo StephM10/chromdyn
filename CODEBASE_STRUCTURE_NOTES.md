@@ -238,8 +238,7 @@ Supported optimization methods:
 - `nadam`
 - `rmsprop`
 - `adagrad`
-- `sgd`
-- `gd`
+- `sgd` applies the full supplied gradient in one step
 
 Supported learning-rate schedulers:
 

@@ -14,7 +14,7 @@ from .hic_utils import HiCManager
 class EnergyLandscapeOptimizer:
     _MOMENTS = {
         "adam": ("m_dw", "v_dw"), "nadam": ("m_dw", "v_dw"),
-        "rmsprop": ("v_dw",), "adagrad": ("G_dw",), "gd": (), "sgd": (),
+        "rmsprop": ("v_dw",), "adagrad": ("G_dw",), "sgd": (),
     }
     VALID_METHODS = frozenset(_MOMENTS)
 
@@ -44,29 +44,25 @@ class EnergyLandscapeOptimizer:
         scheduler_step: int = 100,
         scheduler_eta_min: float = 0.001,
         scheduler_T_max: int = 120,
-        sgd_batch_fraction: float = 0.5,
         save_dir: str = "opt_params",
     ):
         """
         Initializes the Energy Landscape Optimizer with given hyperparameters and learning rate scheduler.
 
         Parameters:
-            mu, rc: Model hyperparameters.
-            method: Optimizer method, e.g., "adam", "nadam", "rmsprop", "adagrad", "sgd", "gd".
-                - "gd": Vanilla (batch) gradient descent using the full gradient.
-                - "sgd": Stochastic gradient descent with mini-batch sampling of matrix entries.
+            method: "adam", "nadam", "rmsprop", "adagrad" or "sgd".
+                "sgd" applies the entire supplied gradient once per iteration.
+                Simulation sampling is performed before this update.
             eta: Initial learning rate.
             beta1, beta2, epsilon: Adam/Nadam hyperparameters. RMSProp uses
                 beta1 as its squared-gradient decay rho (existing convention).
             it: Initial iteration counter.
-            error_pca_weight: Weight for regularizing error using PCA.
             scheduler: Type of learning rate scheduler ("none", "step", "cosine", or "exponential").
             scheduler_decay: Decay factor (used as lambda for exponential decay, or decay factor for step decay).
             scheduler_step: Number of iterations per step decay.
             scheduler_eta_min: Minimum learning rate for the cosine scheduler.
             scheduler_T_max: Iteration of the first cosine minimum. The cosine
                 continues past this point; it is not clamped to eta_min.
-            sgd_batch_fraction: Fraction of matrix entries to sample per SGD step (0, 1]. Default 0.5.
         """
         self.beta1 = beta1
         self.beta2 = beta2
@@ -80,7 +76,6 @@ class EnergyLandscapeOptimizer:
         self.force_field = None
         self.updated_force_field = None
         self.error = None
-        self.sgd_batch_fraction = sgd_batch_fraction
         self.save_dir = save_dir
         Path(self.save_dir).mkdir(parents=True, exist_ok=True)
 
@@ -216,19 +211,8 @@ class EnergyLandscapeOptimizer:
                 np.sqrt(self.opt_params["G_dw"]) + self.epsilon
             )
 
-        elif self.method == "gd":
-            w = lambda_t - self.eta * grad
-
         elif self.method == "sgd":
-            # True stochastic gradient descent: randomly sample a fraction of
-            # upper-triangular gradient entries, then symmetrize.
-            rand_mask = np.random.rand(*grad.shape) < self.sgd_batch_fraction
-            rand_mask = np.triu(rand_mask, k=1)
-            rand_mask = rand_mask | rand_mask.T
-            np.fill_diagonal(rand_mask, False)
-            # Scale by 1/fraction so the expected value equals the full gradient
-            stochastic_grad = grad * rand_mask / self.sgd_batch_fraction
-            w = lambda_t - self.eta * stochastic_grad
+            w = lambda_t - self.eta * grad
         else:
             raise ValueError(
                 f"Unsupported optimization method '{self.method}'. Choose from {sorted(self.VALID_METHODS)}."
@@ -258,7 +242,11 @@ class EnergyLandscapeOptimizer:
     def get_updated_params(
         self, lambda_t: np.ndarray, phi_sim: np.ndarray
     ) -> np.ndarray:
-        """Computes and updates the force field from the given file."""
+        """Update from a contact matrix averaged at the current lambda_t.
+
+        The fixed experimental mask excludes zero or filtered contacts.
+        Each retained off-diagonal pair contributes on every SGD step.
+        """
         masked_phi_sim = phi_sim * self.mask
         grad = self.get_error_gradient(masked_phi_sim)
         updated_lambda = self.update_step(grad, lambda_t)

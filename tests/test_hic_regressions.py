@@ -411,3 +411,16 @@ def test_contact_maps_match_independent_scalar_reference(tmp_path, seed, dtype, 
             expected = expected.astype(np.float32)
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
         np.testing.assert_array_equal(np.diag(actual), 0)
+
+
+def test_signed_neighbor_offset_is_symmetric():
+    matrix = np.eye(3)
+    result = manager().update_kth_neighbor(matrix, -1, 5.)
+    np.testing.assert_array_equal(result, [[1, 5, 0], [5, 1, 5], [0, 5, 1]])
+    np.testing.assert_array_equal(matrix, np.eye(3))
+
+
+def test_random_hic_has_a_replayable_local_seed():
+    a = manager().get_numpy_from_hic(8)
+    np.testing.assert_array_equal(a, manager().get_numpy_from_hic(8))
+    assert not np.array_equal(a, manager().get_numpy_from_hic(8, seed=847))

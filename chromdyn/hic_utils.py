@@ -153,12 +153,10 @@ class HiCManager:
 
     def get_flat_matrix(self, mat):
         """
-        Get the averaged Hi-C map.
-        Normalize pairwise contact frequencies by the average frequency between similarly distant genomic loci.
+        Return a symmetric matrix of means by genomic separation.
 
-        Args:
-            mat (np.ndarray): Input Hi-C contact matrix.
-            tol (float): Tolerance to avoid division by zero, default is 1e-8.
+        Each upper diagonal contributes its mean to both mirrored diagonals.
+        Integer counts are promoted to preserve fractional means.
 
         Returns:
             np.ndarray: Averaged Hi-C contact matrix.
@@ -183,6 +181,7 @@ class HiCManager:
     def update_kth_neighbor(self, matrix, k, val):
         res = matrix.copy()
         n = matrix.shape[0]
+        k = abs(k)
         idx = np.arange(n - k)
         res[idx, idx + k] = val
         res[idx + k, idx] = val
@@ -228,12 +227,13 @@ class HiCManager:
         res[i, j] = res[j, i] = 1.0
         return res
 
-    def get_numpy_from_hic(self, hicmap, skiprows=0, skipcols=0):
+    def get_numpy_from_hic(self, hicmap, skiprows=0, skipcols=0, *, seed=42):
         """
         Attempts to load or generate Hi-C map based on the type of input.
 
         Args:
             hicmap (str, np.ndarray, int): Hi-C data source.
+            seed: Local random seed for a synthetic matrix requested by size.
         """
 
         if isinstance(hicmap, (str, os.PathLike)):
@@ -255,7 +255,7 @@ class HiCManager:
         elif isinstance(hicmap, (int, np.integer)):
             if hicmap <= 0:
                 raise ValueError("Hi-C map size must be positive")
-            random_map = np.random.random(size=(hicmap, hicmap))
+            random_map = np.random.default_rng(seed).random(size=(hicmap, hicmap))
             hic = (random_map + random_map.T) / 2
             np.fill_diagonal(hic, 0)
         else:

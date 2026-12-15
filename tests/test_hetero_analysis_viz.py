@@ -83,3 +83,67 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp_path:
         from pathlib import Path
         test_hetero_visualization(Path(tmp_path))
+
+
+@pytest.mark.parametrize("colors", [["r", "b"], ["#ff0000", "#0000ff"],
+                                     np.array([[1., 0., 0., 1.], [0., 0., 1., 1.]])])
+def test_animation_chain_colors(colors):
+    from chromdyn import TopologyGenerator
+    from chromdyn.visualization import visualize_animation
+
+    traj = MockTrajectory(np.eye(3)[None])
+    gen = TopologyGenerator()
+    gen.gen_top([1, 2])
+    traj.topology = gen.topology
+    anim = visualize_animation(traj, colors=colors)
+    collection = anim._fig.axes[0].collections[0]
+    anim._fig.canvas.draw()
+    # Matplotlib orders 3-D points by depth on draw.
+    rgb = collection.get_facecolors()[:, :3]
+    np.testing.assert_allclose(rgb[np.argsort(rgb[:, 0])], [[0, 0, 1], [0, 0, 1], [1, 0, 0]])
+
+
+def test_animation_save_errors_are_visible(tmp_path, monkeypatch):
+    from matplotlib.animation import FuncAnimation
+    from chromdyn.visualization import visualize_animation
+
+    def fail(animation, *args, **kwargs):
+        animation._fig.canvas.draw()
+        raise OSError("encoder failed")
+
+    monkeypatch.setattr(FuncAnimation, "save", fail)
+    traj = MockTrajectory(np.eye(3)[None])
+    with pytest.raises(ValueError, match="at least one frame"):
+        visualize_animation(traj, start_frame=1, output_name=tmp_path / "empty.gif")
+    with pytest.raises(ValueError, match="extension"):
+        visualize_animation(traj, output_name=tmp_path / "file.bad")
+    with pytest.raises(OSError, match="encoder failed"):
+        visualize_animation(traj, output_name=tmp_path / "file.mp4")
+
+
+def test_animation_saves_a_readable_gif(tmp_path):
+    from PIL import Image
+    from chromdyn.visualization import visualize_animation
+
+    path = tmp_path / "beads.gif"
+    traj = MockTrajectory(np.stack((np.eye(3), np.eye(3)[::-1])))
+    visualize_animation(traj, output_name=path, r=np.array([.04, .05, .06]))
+    with Image.open(path) as gif:
+        assert gif.n_frames == 2
+
+
+@pytest.mark.parametrize("pbc,wrap", [(False, True), (True, False), (True, True)])
+def test_animation_wrapping_requires_both_flags(pbc, wrap):
+    from chromdyn.visualization import visualize_animation
+
+    traj = MockTrajectory(np.eye(3)[None])
+    calls = []
+
+    def wrapped(**kwargs):
+        calls.append(True)
+        return traj.xyz(**kwargs)
+
+    traj.xyz_wrapped = wrapped
+    anim = visualize_animation(traj, PBC=pbc, wrap=wrap)
+    anim._fig.canvas.draw()
+    assert bool(calls) == (pbc and wrap)
