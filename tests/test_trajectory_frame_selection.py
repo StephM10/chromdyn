@@ -139,3 +139,130 @@ def test_empty_frame_selection_returns_empty_distribution(tmp_path):
         )
     finally:
         t.close()
+
+
+def test_persistence_counts_real_pairs_within_chains():
+    gen = TopologyGenerator()
+    types = np.array(["A"]*25 + ["B"]*22 + ["B"]*25 + ["A"]*22)
+    gen.gen_top([47, 47], types=types.tolist())
+    traj = Trajectory()
+    traj.topology = gen.topology
+    first = np.arange(47)
+    second = 1000. + np.arange(47) % 2
+    pos = np.zeros((1, 94, 3))
+    pos[0, :, 0] = np.r_[first, second]
+    result = traj.compute_persistent_length_type(custom_types=types, positions=pos,
+                                                device="cpu", max_bond_sep=3)
+    for key in ("general", "A", "B"):
+        expected = []
+        for lag in range(4):
+            pairs = []
+            for start in (0, 47):
+                bonds = np.diff(pos[0, start:start+47, 0])
+                labels = types[start:start+47]
+                for i in range(len(bonds)-lag):
+                    if key == "general" or np.all(labels[i:i+lag+2] == key):
+                        pairs.append(bonds[i] * bonds[i+lag])
+            expected.append(np.mean(pairs))
+        assert result[key]["mean_bond_length"] == 1
+        np.testing.assert_allclose(result[key]["tangent_corr"], expected, atol=1e-12)
+
+
+def test_rg_components_have_same_structure_for_one_type(tmp_path):
+    path = tmp_path / "uniform.cndb"
+    write_cndb(path, [0, 1])
+    traj = Trajectory(path)
+    try:
+        result = traj.compute_rg_type(get_components=True)["general"]
+        np.testing.assert_allclose(result["total"], [0.5, 0.5])
+        np.testing.assert_allclose(result["components"], [[0, 0.5, 0]] * 2)
+    finally:
+        traj.close()
+
+
+def test_animation_uses_per_bead_marker_sizes_on_first_frame(tmp_path):
+    import matplotlib.pyplot as plt
+    from chromdyn.visualization import visualize_animation
+
+    gen = TopologyGenerator()
+    gen.gen_top([3])
+    path = tmp_path / "markers.cndb"
+    writer = SaveStructure(path, False, gen.topology)
+    try:
+        writer.saveFile["0"] = np.eye(3)
+        writer.saveFile["1"] = np.eye(3) + 1.
+    finally:
+        writer.close()
+    traj = Trajectory(path)
+    try:
+        anim = visualize_animation(traj, r=np.array([.04, .05, .06]))
+        anim._fig.canvas.draw()
+        sizes = np.sort(anim._fig.axes[0].collections[0].get_sizes())
+        np.testing.assert_allclose(sizes / sizes[0], np.array([4, 5, 6])**2 / 16)
+    finally:
+        plt.close("all")
+        traj.close()
+
+
+def test_wrapping_check_uses_only_within_chain_bonds_and_box_scale(tmp_path, caplog):
+    import logging
+
+    gen = TopologyGenerator()
+    gen.gen_top([3, 3])
+    traj = Trajectory()
+    traj.topology = gen.topology
+    traj.box_vectors = np.eye(3)[None] * 100
+    coords = np.zeros((1, 6, 3))
+    coords[0, :, 0] = [0, 12, 24, 80, 81, 82]
+    traj.xyz = lambda frames: coords
+    with caplog.at_level(logging.WARNING, logger="chromdyn.traj_utils"):
+        traj.check_if_wrapped()
+        assert not caplog.records
+        traj.box_vectors = np.eye(3)[None] * 5
+        coords[0, :, 0] = [4.9, .1, .3, 2., 2.2, 2.4]
+        traj.check_if_wrapped()
+        assert "wrapped" in caplog.text.lower()
+
+
+def test_persistence_checks_frame_selection_before_using_periodic_boxes(tmp_path):
+    path = tmp_path / "subset.cndb"
+    xyz = np.zeros((3, 5, 3))
+    xyz[:, :, 0] = np.arange(5)
+    write_cndb(path, [0, 1, 2], xyz, np.eye(3) * 9.)
+    traj = Trajectory(path)
+    try:
+        subset = traj.xyz(frames=[1, None, 1])
+        with pytest.raises(ValueError, match="box_vectors.*frame"):
+            traj.compute_persistent_length_type(positions=subset, device="cpu")
+        result = traj.compute_persistent_length_type(
+            positions=subset, box_vectors=traj.box_vectors[1:], device="cpu")
+        assert result["general"]["mean_bond_length"] == 1.
+    finally:
+        traj.close()
+
+
+@pytest.mark.parametrize("reason", ["missing", "driver"])
+def test_analysis_defaults_fall_back_without_cuda(tmp_path, monkeypatch, reason):
+    from types import SimpleNamespace
+    from chromdyn import traj_utils
+
+    def count():
+        if reason == "driver":
+            raise RuntimeError("no driver")
+        return 0
+
+    fake = SimpleNamespace(cuda=SimpleNamespace(runtime=SimpleNamespace(getDeviceCount=count)))
+    monkeypatch.setattr(traj_utils, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(traj_utils, "cp", fake)
+    xyz = np.zeros((1, 4, 3))
+    xyz[0, :, 0] = np.arange(4)
+    path = tmp_path / "device.cndb"
+    write_cndb(path, [0], xyz)
+    traj = Trajectory(path)
+    try:
+        assert traj_utils.Analyzer.compute_tangent_correlation(xyz)["mean_bond_length"] == 1
+        assert traj.compute_persistent_length_type()["general"]["mean_bond_length"] == 1
+        distances = traj.get_distance_distribution_by_separation_and_type()
+        np.testing.assert_array_equal(distances["A-A"], [1., 1., 1.])
+    finally:
+        traj.close()

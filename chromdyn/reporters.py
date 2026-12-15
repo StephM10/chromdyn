@@ -11,7 +11,7 @@ from openmm.app import Simulation
 from openmm import System, State
 from openmm.app import Topology
 import openmm.unit as unit
-from openmm import CMMotionRemover, BrownianIntegrator
+from openmm import CMMotionRemover, BrownianIntegrator, CustomExternalForce
 from .integrators import ActiveBrownianIntegrator, ActiveBrownianIntegratorLegacy, ActiveLangevinIntegrator
 import os
 from datetime import datetime
@@ -165,6 +165,25 @@ class SaveStructure:
 
 
 class StabilityReporter:
+    _ACTIVE_INTEGRATORS = (ActiveBrownianIntegrator, ActiveBrownianIntegratorLegacy, ActiveLangevinIntegrator)
+
+    @classmethod
+    def validate_reference(cls, integrator, reference_energy):
+        """Validate at setup and for callers that attach this reporter directly."""
+        if reference_energy is not None:
+            if unit.is_quantity(reference_energy):
+                reference_energy = reference_energy.value_in_unit(unit.kilojoule_per_mole)
+            if not np.isfinite(reference_energy) or reference_energy <= 0:
+                raise ValueError("reference_energy must be finite and positive")
+        elif integrator is not None and not (
+            hasattr(integrator, "getTemperature") or isinstance(integrator, cls._ACTIVE_INTEGRATORS)
+        ):
+            raise ValueError(
+                "Integrator has no known thermal scale. Set stability_reference_energy "
+                "in kJ/mol per particle or use stability_check=False."
+            )
+        return reference_energy
+
     def __init__(
         self,
         filename: Union[str, Path],
@@ -175,6 +194,7 @@ class StabilityReporter:
         scale: float = 1.0,
         force_reinitialize: bool = True,
         reference_energy: Optional[float] = None,
+        seed: int = 42,
     ):
         """Monitor energy per particle in kJ/mol.
 
@@ -184,12 +204,8 @@ class StabilityReporter:
         Unknown custom integrators must supply reference_energy; their velocities
         are not reset without a known thermostat temperature.
         """
-        if reference_energy is not None:
-            if unit.is_quantity(reference_energy):
-                reference_energy = reference_energy.value_in_unit(unit.kilojoule_per_mole)
-            if not np.isfinite(reference_energy) or reference_energy <= 0:
-                raise ValueError("reference_energy must be finite and positive")
-        self.reference_energy = reference_energy
+        self.reference_energy = self.validate_reference(None, reference_energy)
+        self._reset_rng = np.random.default_rng(seed)
         self.is_paused = False
         self.saveFile = open(filename, "w")
         self.interval: int = reportInterval
@@ -246,11 +262,11 @@ class StabilityReporter:
         if hasattr(integrator, "getTemperature"):
             temperature = integrator.getTemperature().value_in_unit(unit.kelvin)
             kbT = 0.008314*temperature
-        elif isinstance(integrator, (ActiveBrownianIntegrator, ActiveBrownianIntegratorLegacy, ActiveLangevinIntegrator)):
+        elif isinstance(integrator, self._ACTIVE_INTEGRATORS):
             kbT = integrator.getGlobalVariableByName("kbT")
             temperature = kbT/0.008314
-        elif self.reference_energy is None:
-            raise ValueError("Unknown custom integrator requires reference_energy for StabilityReporter")
+        else:
+            self.validate_reference(integrator, self.reference_energy)
 
         reference = self.reference_energy
         if reference is None and kbT is not None and kbT > 0:
@@ -264,7 +280,9 @@ class StabilityReporter:
             return
         action = "Detected"
         if self.force_reinitialize and not overdamped and temperature is not None:
-            simulation.context.setVelocitiesToTemperature(temperature, np.random.randint(100_000))
+            # OpenMM treats seed zero as a request for a unique random seed.
+            seed = int(self._reset_rng.integers(1, 2**31))
+            simulation.context.setVelocitiesToTemperature(temperature, seed)
             action = "Reinitialized velocities"
         message = f"<<INSTABILITY | {action}>> Step {simulation.currentStep}: K.E. = {e_kinetic:.2f} | P.E. = {e_potential:.2f}"
         self.saveFile.write(message+"\n")
@@ -342,53 +360,54 @@ class EnergyReporter:
         return (steps_to_next_report, True, False, False, True)
 
     def report(self, simulation: Simulation, state: State) -> None:
+        if self.is_paused:
+            return
         if not self.is_initialized:
             self._initialize_constants(simulation)
             self._make_header(simulation)
 
-        if not self.is_paused:
-            system: System = simulation.system
-            context = simulation.context
-            num_particles: int = system.getNumParticles()
-            positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometers)
-            Rg: float = Analyzer.compute_RG(positions, print_choice=False)
+        system: System = simulation.system
+        context = simulation.context
+        num_particles: int = system.getNumParticles()
+        positions = state.getPositions(asNumpy=True).value_in_unit(unit.nanometers)
+        Rg: float = Analyzer.compute_RG(positions, print_choice=False)
 
-            integrator = simulation.context.getIntegrator()
-            if hasattr(integrator, "computeSystemTemperature"):
-                temperature: float = (
-                    integrator.computeSystemTemperature().value_in_unit(unit.kelvin)
+        integrator = simulation.context.getIntegrator()
+        if hasattr(integrator, "computeSystemTemperature"):
+            temperature: float = (
+                integrator.computeSystemTemperature().value_in_unit(unit.kelvin)
+            )
+        else:
+            temperature = (
+                2
+                * state.getKineticEnergy()
+                / (self._dof * unit.MOLAR_GAS_CONSTANT_R)
+            ).value_in_unit(unit.kelvin)
+
+        ke_per_particle: float = (
+            state.getKineticEnergy().value_in_unit(unit.kilojoules_per_mole)
+            / num_particles
+        )
+        pe_per_particle: float = (
+            state.getPotentialEnergy().value_in_unit(unit.kilojoules_per_mole)
+            / num_particles
+        )
+        self.saveFile.write(
+            f"{simulation.currentStep:<10} {temperature:<12.3f} {Rg:<10.4f} {ke_per_particle:<15.4f} {pe_per_particle:<15.4f}"
+        )
+
+        if self.report_force_grp:
+            for i, force in enumerate(system.getForces()):
+                group: int = force.getForceGroup()
+                state_grp = context.getState(getEnergy=True, groups={group})
+                pot_energy: float = state_grp.getPotentialEnergy().value_in_unit(
+                    unit.kilojoules_per_mole
                 )
-            else:
-                temperature = (
-                    2
-                    * state.getKineticEnergy()
-                    / (self._dof * unit.MOLAR_GAS_CONSTANT_R)
-                ).value_in_unit(unit.kelvin)
+                pe_grp_per_particle: float = pot_energy / num_particles
+                self.saveFile.write(f"{pe_grp_per_particle:<20.4f}")
 
-            ke_per_particle: float = (
-                state.getKineticEnergy().value_in_unit(unit.kilojoules_per_mole)
-                / num_particles
-            )
-            pe_per_particle: float = (
-                state.getPotentialEnergy().value_in_unit(unit.kilojoules_per_mole)
-                / num_particles
-            )
-            self.saveFile.write(
-                f"{simulation.currentStep:<10} {temperature:<12.3f} {Rg:<10.4f} {ke_per_particle:<15.4f} {pe_per_particle:<15.4f}"
-            )
-
-            if self.report_force_grp:
-                for i, force in enumerate(system.getForces()):
-                    group: int = force.getForceGroup()
-                    state_grp = context.getState(getEnergy=True, groups={group})
-                    pot_energy: float = state_grp.getPotentialEnergy().value_in_unit(
-                        unit.kilojoules_per_mole
-                    )
-                    pe_grp_per_particle: float = pot_energy / num_particles
-                    self.saveFile.write(f"{pe_grp_per_particle:<20.4f}")
-
-            self.saveFile.write("\n")
-            self.saveFile.flush()
+        self.saveFile.write("\n")
+        self.saveFile.flush()
 
 
 class ForceFieldReporter:
@@ -459,16 +478,27 @@ class ForceFieldReporter:
         if hasattr(force_obj, "getNumPerParticleParameters") and force_obj.getNumPerParticleParameters() > 0:
             pp = [force_obj.getPerParticleParameterName(i) for i in range(force_obj.getNumPerParticleParameters())]
             lines.append(f"  Per-particle params: {', '.join(pp)}")
+            values = []
+            for index in range(force_obj.getNumParticles()):
+                params = force_obj.getParticleParameters(index)
+                if isinstance(force_obj, CustomExternalForce):
+                    _, params = params
+                values.append(params)
+            if values:
+                for name, column in zip(pp, np.asarray(values).T):
+                    if np.all(column == column[0]):
+                        lines.append(f"  Per-particle param: {name} = {column[0]}")
+                    else:
+                        lines.append(f"  Per-particle param: {name} (Heterogeneous array)")
+                        lines.append(f"  full_{name}_array: {column.tolist()}")
 
         if hasattr(force_obj, "getNumPerBondParameters") and force_obj.getNumPerBondParameters() > 0:
             pb = [force_obj.getPerBondParameterName(i) for i in range(force_obj.getNumPerBondParameters())]
             lines.append(f"  Per-bond params   : {', '.join(pb)}")
 
         if hasattr(force_obj, "getCutoffDistance"):
-            try:
-                lines.append(f"  Cutoff (nm)       : {float(force_obj.getCutoffDistance()):.4f}")
-            except Exception:
-                pass
+            cutoff = force_obj.getCutoffDistance().value_in_unit(unit.nanometer)
+            lines.append(f"  Cutoff (nm)       : {cutoff:.4f}")
 
         if hasattr(force_obj, "getNonbondedMethod"):
             lines.append(f"  Nonbonded method  : {self._nb_method_name(force_obj.getNonbondedMethod())}")
@@ -484,28 +514,6 @@ class ForceFieldReporter:
 
         if hasattr(force_obj, "getFrequency"):
             lines.append(f"  Removal frequency : {force_obj.getFrequency()}")
-
-        if hasattr(force_obj, "getNumPerParticleParameters") and hasattr(force_obj, "getNumParticles"):
-            num_p = force_obj.getNumParticles()
-            if num_p > 0:
-                for i in range(force_obj.getNumPerParticleParameters()):
-                    pname = force_obj.getPerParticleParameterName(i)
-                    vals = []
-                    for p in range(num_p):
-                        try:
-                            # getParticleParameters returns (parameters_tuple)
-                            params = force_obj.getParticleParameters(p)
-                            vals.append(params[0][i])
-                        except Exception:
-                            pass
-                    if len(vals) == num_p:
-                        import numpy as np
-                        vals_arr = np.array(vals)
-                        if len(np.unique(vals_arr)) > 1:
-                            lines.append(f"  Per-particle param: {pname} (Heterogeneous array)")
-                            lines.append(f"  full_{pname}_array: {vals_arr.tolist()}")
-                        else:
-                            lines.append(f"  Per-particle param: {pname} = {vals_arr[0]}")
 
         return lines
 
@@ -531,7 +539,7 @@ class ForceFieldReporter:
                 import numpy as np
                 mass_arr = np.array(mass_data)
                 if len(np.unique(mass_arr)) > 1:
-                    fh.write(f"  particle_mass (Da): Heterogeneous array\n")
+                    fh.write("  particle_mass (Da): Heterogeneous array\n")
                     fh.write(f"  full_mass_array   : {mass_arr.tolist()}\n")
                 else:
                     fh.write(f"  particle_mass (Da): {mass_arr[0]}\n")

@@ -58,7 +58,8 @@ def test_report_false_restores_all_reporters_and_pause_state(
     tmp_path, monkeypatch, raises
 ):
     sim = simulation(tmp_path)
-    setup(sim, stability_check=True)
+    setup(sim, stability_check=True, save_pos=True, save_energy=True)
+    sim.reporters["position"].pause()
 
     class External:
         is_paused = True
@@ -68,7 +69,7 @@ def test_report_false_restores_all_reporters_and_pause_state(
     before = sim.simulation.reporters
 
     def step(n):
-        assert sim.simulation.reporters == []
+        assert sim.simulation.reporters == [sim.reporters["stability"], external]
         if raises:
             raise RuntimeError("expected step failure")
 
@@ -81,6 +82,8 @@ def test_report_false_restores_all_reporters_and_pause_state(
             assert sim.run(1, report=False, verbose=False) is None
         assert sim.simulation.reporters is before
         assert external.is_paused
+        assert sim.reporters["position"].is_paused
+        assert not sim.reporters["energy"].is_paused
     finally:
         sim.save_reports()
 
@@ -126,3 +129,61 @@ def test_module_logger_configuration_is_not_replaced():
         assert logger.level == logging.WARNING
     finally:
         logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("save_forcefield", [False, True])
+@pytest.mark.parametrize("mode", ["quiet", "paused", "normal"])
+def test_equilibration_keeps_energy_detection(tmp_path, save_forcefield, mode):
+    from openmm import CustomExternalForce
+
+    sim = simulation(tmp_path)
+    force = CustomExternalForce("1000")
+    force.addParticle(0, [])
+    sim.system.addForce(force)
+    try:
+        setup(sim, save_pos=True, save_energy=True, save_forcefield=save_forcefield,
+              stability_check=True, force_reinitialize=False, stability_report_interval=1,
+              energy_report_interval=1, pos_report_interval=1)
+        if mode == "paused":
+            sim.pause_reporters()
+        sim.run(2, verbose=False, report=mode != "quiet")
+        assert sim.reporters["position"].savestep == (2 if mode == "normal" else 0)
+        energy = tmp_path / "same_energy_report.txt"
+        assert len(energy.read_text().splitlines()) == (3 if mode == "normal" else 0)
+        assert (tmp_path / "same_stability_report.txt").read_text().count("INSTABILITY") == 2
+        assert (tmp_path / "same_forcefield.txt").exists() == save_forcefield
+        sim.resume_reporters()
+        sim.run(1, verbose=False)
+        assert sim.reporters["position"].savestep == (3 if mode == "normal" else 1)
+        assert len(energy.read_text().splitlines()) == (4 if mode == "normal" else 2)
+    finally:
+        sim.close()
+
+
+def test_unknown_integrator_rejected_before_setup_creates_output(tmp_path):
+    from openmm import VerletIntegrator
+
+    sim = simulation(tmp_path / "missing")
+    integrator = VerletIntegrator(.001)
+    try:
+        with pytest.raises(ValueError, match="stability_reference_energy.*stability_check=False"):
+            setup(sim, integrator=integrator, stability_check=True, save_pos=True)
+        assert sim.simulation is None and not sim.output_dir.exists()
+        setup(sim, integrator=integrator, stability_check=True, stability_reference_energy=1.)
+        sim.run(1, report=False)
+    finally:
+        sim.close()
+
+
+def test_save_pdb_creates_directory_when_all_output_is_disabled(tmp_path):
+    from chromdyn.traj_utils import save_pdb
+
+    sim = simulation(tmp_path / "no_reports")
+    try:
+        setup(sim)
+        save_pdb(sim)
+        assert (sim.output_dir / "same_0.pdb").is_file()
+        save_pdb(sim, filename=tmp_path / "nested" / "structure.pdb")
+        assert (tmp_path / "nested" / "structure.pdb").is_file()
+    finally:
+        sim.close()

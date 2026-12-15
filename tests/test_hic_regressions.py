@@ -138,3 +138,22 @@ def test_hic_map_and_shape_accessors_reflect_loaded_map(tmp_path):
     loaded_txt = hm.get_numpy_from_hic(str(txt))
     assert hm.get_hic_map() is loaded_txt
     assert hm.get_shape() == (2, 2)
+
+
+def test_integer_contact_diagonal_averages_keep_fraction():
+    mat = np.array([[0, 1, 0], [1, 0, 2], [0, 2, 0]])
+    result = manager().get_flat_matrix(mat)
+    assert result[0, 1] == result[2, 1] == 1.5
+
+
+def test_signed_neighbor_offset_is_symmetric():
+    matrix = np.eye(3)
+    result = manager().update_kth_neighbor(matrix, -1, 5.)
+    np.testing.assert_array_equal(result, [[1, 5, 0], [5, 1, 5], [0, 5, 1]])
+    np.testing.assert_array_equal(matrix, np.eye(3))
+
+
+def test_random_hic_has_a_replayable_local_seed():
+    a = manager().get_numpy_from_hic(8)
+    np.testing.assert_array_equal(a, manager().get_numpy_from_hic(8))
+    assert not np.array_equal(a, manager().get_numpy_from_hic(8, seed=847))

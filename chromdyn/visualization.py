@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 try:
     import matplotlib.pyplot as plt
 
-    # import matplotlib.colors as mcolors
+    from matplotlib.colors import to_rgba
     # from matplotlib import cm
     from matplotlib.animation import FuncAnimation, PillowWriter, FFMpegWriter
     from mpl_toolkits.mplot3d import Axes3D
@@ -256,7 +256,6 @@ def visualize(
                 chain_selections.append(np.array(sel))
                 
     n_chains = len(chain_selections)
-    bead_counts = [len(sel) for sel in chain_selections]
 
     # --- 2. Load Coordinates (With Fix) ---
     polymer_coords_orig = []
@@ -537,8 +536,8 @@ def visualize_animation(
     axis_limits : tuple or None, default=None
         (x_min, x_max, y_min, y_max, z_min, z_max). If None, auto-calculated from data.
 
-    colors : list or None, default=None
-        List of colors for each chain (used when color_mode='chain').
+    colors : sequence or None, default=None
+        One Matplotlib color per chain (names, hex codes or RGB(A) rows).
 
     output_name : str or None, default=None
         Output file path for saving the animation. Behavior:
@@ -548,14 +547,13 @@ def visualize_animation(
           most stable on HPC clusters).
         - '.mp4', '.avi', '.mov': Saves as video using FFmpeg writer (requires
           properly installed ffmpeg with codec support).
-        - No extension or unknown extension: Defaults to '.gif'.
+        Missing or unsupported extensions raise ValueError. Save errors propagate.
 
     isring : bool, default=False
         If True, adds a bond between the last and first bead of each chain (circular topology).
 
-    r : float or None, default=None
-        Physical bead radius in nm. If provided, marker size is calculated based on
-        figure DPI and data range for accurate physical representation.
+    r : float, array-like or None, default=None
+        Radius in nm, either a scalar or one value per bead.
 
     recenter : bool, default=True
         If True, subtracts the Center of Mass (COM) from each frame to keep the
@@ -572,7 +570,7 @@ def visualize_animation(
         Only used when color_mode='type'.
 
     PBC : bool, default=False
-        If True, applies Periodic Boundary Condition wrapping to coordinates.
+        Wrapping requires both PBC=True and wrap=True. The box is not drawn.
 
     wrap : bool, default=False
         If True and PBC=True, uses traj.xyz_wrapped() instead of traj.xyz().
@@ -595,25 +593,22 @@ def visualize_animation(
 
     _check_matplotlib()
 
-    # --- 1. Data Preparation (Vectorized) ---
-    if not hasattr(traj, "topology") or traj.topology is None:
-        logger.error("Topology not found.")
-        return
+    if output_name is not None:
+        output_name = os.path.abspath(output_name)
+        ext = os.path.splitext(output_name)[1].lower()
+        if ext not in {".gif", ".mp4", ".avi", ".mov"}:
+            raise ValueError(f"Unsupported animation extension {ext!r}. Use .gif, .mp4, .avi or .mov.")
+        writer_backend = "pillow" if ext == ".gif" else "ffmpeg"
 
-    chain_selections = []
-    if hasattr(traj, "topology") and traj.topology is not None:
-        for chain in traj.topology.chains():
-            sel = [atom.index for atom in chain.atoms()]
-            if len(sel) > 0:
-                chain_selections.append(np.array(sel))
-                
+    if getattr(traj, "topology", None) is None:
+        raise ValueError("Animation requires trajectory topology")
+    chain_selections = [[a.index for a in chain.atoms()] for chain in traj.topology.chains()]
+    chain_selections = [selection for selection in chain_selections if selection]
+    if not chain_selections:
+        raise ValueError("Animation requires at least one bead")
     n_chains = len(chain_selections)
     bead_counts = [len(sel) for sel in chain_selections]
-
-    if n_chains > 0:
-        all_bead_indices = np.concatenate(chain_selections)
-    else:
-        all_bead_indices = np.array([], dtype=int)
+    all_bead_indices = np.concatenate(chain_selections)
     total_beads = len(all_bead_indices)
 
     total_frames = traj.n_frames
@@ -625,28 +620,17 @@ def visualize_animation(
 
     logger.info(f"Loading frames {start_frame} to {end_frame}...")
 
-    # Load Coordinates
-    try:
-        if PBC and wrap:
-            data_raw = traj.xyz_wrapped(
-                frames=[start_frame, end_frame, 1],
-                bead_selection=all_bead_indices.tolist(),
-            )
-        else:
-            data_raw = traj.xyz(
-                frames=[start_frame, end_frame, 1],
-                bead_selection=all_bead_indices.tolist(),
-            )
-
-        data_all = np.nan_to_num(data_raw)
-        if data_all.ndim == 2:
-            data_all = data_all[np.newaxis, :, :]
-    except Exception as e:
-        logger.error(f"Error calling traj.xyz: {e}")
-        return
-
-    if len(data_all) == 0:
-        return
+    if num_anim_frames <= 0:
+        raise ValueError("Animation requires at least one frame")
+    read = traj.xyz_wrapped if PBC and wrap else traj.xyz
+    data_all = np.nan_to_num(read(
+        frames=[start_frame, end_frame, 1],
+        bead_selection=all_bead_indices.tolist(),
+    ))
+    if data_all.ndim == 2:
+        data_all = data_all[np.newaxis, :, :]
+    if data_all.shape != (num_anim_frames, total_beads, 3):
+        raise ValueError("Coordinate shape does not match selected frames and topology")
 
     # --- 2. Recentering ---
     if recenter:
@@ -683,7 +667,7 @@ def visualize_animation(
         end = current_idx + n_beads
 
         if color_mode == "chain":
-            c_val = colors[i] if (colors and i < len(colors)) else cmap(i % 10)
+            c_val = to_rgba(colors[i]) if colors is not None and i < len(colors) else cmap(i % 10)
             atom_colors[start:end] = c_val
 
         chain_indices = np.arange(start, end)
@@ -772,7 +756,7 @@ def visualize_animation(
                 )
 
     # --- 6. Graphics Initialization ---
-    scat = ax.scatter([], [], [], s=s_val, depthshade=True)
+    scat = ax.scatter(*data_all[0].T, s=s_val, depthshade=True)
     scat.set_color(atom_colors)
 
     line_collection = Line3DCollection([], linewidths=1.5, alpha=0.6)
@@ -821,25 +805,6 @@ def visualize_animation(
         plt.close(fig)
         return anim
 
-    # Choose writter based on file extension
-    output_name = os.path.abspath(output_name)
-    _, ext = os.path.splitext(output_name)
-    ext = ext.lower()
-
-    if ext == ".gif":
-        writer_backend = "pillow"
-    elif ext == ".mp4":
-        writer_backend = "ffmpeg"
-    elif ext == ".avi":
-        writer_backend = "ffmpeg"
-    elif ext == ".mov":
-        writer_backend = "ffmpeg"
-    else:
-        # Default to GIF if no extension is provided
-        logger.warning(f"Unknown extension '{ext}', defaulting to .gif")
-        output_name = os.path.splitext(output_name)[0] + ".gif"
-        writer_backend = "pillow"
-
     logger.info(f"Saving animation to {output_name} using writer='{writer_backend}'...")
 
     try:
@@ -854,14 +819,11 @@ def visualize_animation(
         else:  # pillow
             anim.save(output_name, writer="pillow", fps=fps, dpi=150)
         logger.info(f"Successfully saved animation to {output_name}")
-    except Exception as e:
-        logger.error(f"Error saving animation: {e}")
-        if writer_backend == "ffmpeg":
-            logger.info(
-                "Tip: Try using writer='pillow' to save as GIF instead (no ffmpeg dependency)"
-            )
-
-    plt.close(fig)
+    except Exception:
+        logger.exception("Failed to save animation to %s", output_name)
+        raise
+    finally:
+        plt.close(fig)
 
 
 # This function actually relies on the topology format inside cndb files

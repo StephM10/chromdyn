@@ -103,3 +103,20 @@ def test_unknown_custom_integrator_with_reference_does_not_invent_temperature(tm
         assert "INSTABILITY" in p.read_text()
     finally:
         reporter.close()
+
+
+def test_velocity_reset_seeds_replay_without_reusing_a_single_draw(tmp_path):
+    def reset_sequence(name, **options):
+        sim, state, calls = report_input(LangevinIntegrator(10, 1, .01))
+        reporter = StabilityReporter(tmp_path / name, potential_threshold=1, **options)
+        try:
+            for _ in range(3):
+                reporter.report(sim, state)
+            return [seed for _, seed in calls]
+        finally:
+            reporter.close()
+
+    seeds = reset_sequence("first")
+    assert seeds == reset_sequence("repeat")
+    assert len(set(seeds)) == 3 and min(seeds) > 0
+    assert seeds != reset_sequence("replica", seed=47)

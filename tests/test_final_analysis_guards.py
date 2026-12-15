@@ -68,3 +68,28 @@ def test_writhe_rejects_nonfinite_coordinates(bad, method, entry):
             Analyzer.compute_writhe_trajectory(
                 np.array([corrupt]), processes=1, method=method
             )
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_tangent_box_forms_agree_and_reject_tilt(device):
+    if device == "gpu":
+        _require_gpu()
+    lengths = np.array([10., 12., 20.])
+    pos = np.array([[[9, 11, 0], [0, 11, 0], [0, 0, 0], [1, 0, 0]]])
+    for box in (lengths, np.diag(lengths), np.diag(lengths)[None]):
+        result = Analyzer.compute_tangent_correlation(pos, max_s=2, device=device, box_vectors=box)
+        np.testing.assert_allclose(result["tangent_corr"], [1., 0., 1.], atol=1e-12)
+        assert result["mean_bond_length"] == pytest.approx(1.)
+    tilted = np.diag(lengths)
+    tilted[1, 0] = 3.
+    with pytest.raises(ValueError, match="orthorhombic"):
+        Analyzer.compute_tangent_correlation(pos, device=device, box_vectors=tilted)
+    np.testing.assert_array_equal(Analyzer.wrap_coordinates([[-1, -1, -1]], lengths.tolist()), [[9, 11, 19]])
+    with pytest.raises(ValueError, match="orthorhombic"):
+        Analyzer.wrap_coordinates(pos, tilted)
+
+
+def test_single_bond_tangent_has_only_zero_lag():
+    result = Analyzer.compute_tangent_correlation(np.array([[0., 0, 0], [2., 0, 0]]), device="cpu")
+    np.testing.assert_array_equal(result["tangent_corr"], [1.])
+    assert result["mean_bond_length"] == 2.

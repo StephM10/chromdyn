@@ -487,7 +487,7 @@ class Analyzer:
         positions: np.ndarray,
         max_s: Optional[int] = None,
         bond_indices: Optional[np.ndarray] = None,
-        device: str = 'gpu',
+        device: str = 'auto',
         box_vectors: Optional[np.ndarray] = None,
     ) -> dict:
         R"""
@@ -526,9 +526,8 @@ class Analyzer:
             are used. This allows computing tangent correlations for a
             *subset* of bonds (e.g., within a contiguous type segment).
             Bond index i corresponds to the vector r_{i+1} - r_i.
-        device : str, default ``'gpu'``
-            Compute backend.  ``'gpu'`` uses CuPy for accelerated
-            bond-vector / dot-product computation (requires CuPy).
+        device : str, default ``'auto'``
+            Auto selects CuPy when a CUDA device is available, otherwise NumPy.
             The final Lp fit is always performed on CPU.
         box_vectors : np.ndarray, optional
             Periodic box vectors to apply Minimum Image Convention (MIC)
@@ -577,10 +576,7 @@ class Analyzer:
             )
 
         # ---- Select compute backend ----
-        use_gpu = (device.lower() == 'gpu')
-        if use_gpu and not CUPY_AVAILABLE:
-            logger.warning("CuPy not available. Falling back to CPU.")
-            use_gpu = False
+        use_gpu = Analyzer._check_platform(device)
         xp = cp if use_gpu else np
 
         # Transfer to device
@@ -592,21 +588,13 @@ class Analyzer:
 
         # ---- Apply Minimum Image Convention (MIC) if box provided ----
         if box_vectors is not None:
-            box_d = xp.asarray(box_vectors)
-            if box_d.ndim == 3:
-                # (T, 3, 3) -> diagonal -> (T, 1, 3)
-                box_diag = xp.diagonal(box_d, axis1=1, axis2=2)[:, xp.newaxis, :]
-            elif box_d.ndim == 1:
-                # (3,) -> (1, 1, 3)
-                box_diag = box_d[xp.newaxis, xp.newaxis, :]
-            elif box_d.ndim == 2 and box_d.shape == (3, 3):
-                # (3, 3) -> (1, 1, 3)
-                box_diag = xp.diagonal(box_d)[:, xp.newaxis, :]
-            else:
-                raise ValueError("box_vectors must be (3,), (3, 3), or (T, 3, 3)")
-            
-            # MIC: delta = delta - box_diag * round(delta / box_diag)
-            all_bond_vectors -= box_diag * xp.round(all_bond_vectors / box_diag)
+            lengths = _orthorhombic_lengths(box_vectors)
+            if lengths.ndim == 2:
+                if len(lengths) != len(positions):
+                    raise ValueError("Supply box_vectors matching the selected frame count")
+                lengths = lengths[:, None, :]
+            box = xp.asarray(lengths)
+            all_bond_vectors = all_bond_vectors - box * xp.rint(all_bond_vectors / box)
 
         all_bond_lengths = xp.linalg.norm(
             all_bond_vectors, axis=-1, keepdims=True
@@ -639,23 +627,19 @@ class Analyzer:
         # Lower bound (fit):   need at least this many s-values for a
         #   reliable exponential fit of ln C(s).
         NOISE_FRAC = 0.5
-        MIN_FIT_POINTS = 10
         GLOBAL_CAP = 200  # absolute cap for computational cost
 
         max_s_from_noise = max(1, int(n_bonds * NOISE_FRAC))
 
         if max_s is None:
-            max_s = min(max_s_from_noise, GLOBAL_CAP)
+            max_s = min(max_s_from_noise, GLOBAL_CAP, n_bonds - 1)
         else:
             # User-specified: only apply the hard physical limit
             max_s = min(max_s, n_bonds - 1)
 
-        # Can we meet the fit-quality requirement?
-        fit_reliable = (max_s >= MIN_FIT_POINTS)
-
         if max_s < 1:
             # Not enough bonds to compute any correlation
-            mean_bl = float(xp.mean(bond_lengths_sel))
+            mean_bl = float(xp.mean(bond_lengths_sel)) if bond_lengths_sel.size else np.nan
             if use_gpu:
                 del positions_d, all_bond_vectors, all_bond_lengths
                 del safe_lengths, all_unit_tangents, unit_tangents, bond_lengths_sel
@@ -694,8 +678,14 @@ class Analyzer:
         else:
             tangent_corr = np.asarray(tangent_corr_d)
 
-        # ---- Fit persistent length via log-linear regression (CPU) ----
-        # C(s) = exp(-s * b / Lp)  =>  ln C(s) = -(b / Lp) * s
+        return Analyzer._summarize_tangent_correlation(tangent_corr, mean_bond_length)
+
+    @staticmethod
+    def _summarize_tangent_correlation(tangent_corr, mean_bond_length):
+        # C(s) = exp(-s * b / Lp). Use the same fit checks for single and pooled curves.
+        max_s = len(tangent_corr) - 1
+        MIN_FIT_POINTS = 10
+        fit_reliable = max_s >= MIN_FIT_POINTS
         s_vals = np.arange(max_s + 1)
         contour_length = s_vals * mean_bond_length
 
@@ -757,15 +747,7 @@ class Analyzer:
         Returns:
             positions_wrapped: Coordinates within [0, box_length]
         """
-        # Handle cubic box usually stored as [Lx, Ly, Lz] or diagonals of 3x3
-        if box_vectors.shape == (3, 3):
-            box_diag = np.diag(box_vectors)
-        else:
-            box_diag = np.array(box_vectors)
-
-        # Modulo operation handles the wrapping
-        # positions % box_diag ensures result is in [0, L)
-        return positions % box_diag
+        return np.asarray(positions) % _orthorhombic_lengths(box_vectors)
 
     # =========================================================================
     # Public Interface: VACF
@@ -860,24 +842,21 @@ class Analyzer:
     # =========================================================================
     @staticmethod
     def _check_platform(platform: str) -> bool:
-        """Returns True if GPU should be used, False otherwise."""
-        if platform.upper() == "CUDA" or platform.upper() == "GPU":
-            if not CUPY_AVAILABLE:
-                warnings.warn(
-                    "CUDA requested but CuPy not installed. Falling back to CPU."
-                )
-                return False
-            return True
-        elif platform.upper() == "CPU":
+        """Choose a usable backend, including on hosts with CuPy but no driver."""
+        mode = platform.lower()
+        if mode == "cpu":
             return False
-        else:  # 'auto'
-            if CUPY_AVAILABLE:
-                try:
-                    if cp.cuda.runtime.getDeviceCount() > 0:
-                        return True
-                except Exception:
-                    pass
-            return False
+        if mode not in {"auto", "cuda", "gpu"}:
+            raise ValueError("device must be 'auto', 'cpu', 'cuda' or 'gpu'")
+        if CUPY_AVAILABLE:
+            try:
+                if cp.cuda.runtime.getDeviceCount() > 0:
+                    return True
+            except RuntimeError as error:
+                logger.debug("CUDA device query failed: %s", error)
+        if mode != "auto":
+            warnings.warn("No usable CUDA device. Falling back to CPU.")
+        return False
 
     # =========================================================================
     # Unified Backend Implementation: VACF (CPU / GPU)
@@ -1721,6 +1700,10 @@ def _sorted_frame_keys(h5_file):
 def _orthorhombic_lengths(boxes):
     """Validate the box convention shared by trajectory and Hi-C MIC paths."""
     boxes = np.asarray(boxes, dtype=float)
+    if boxes.shape == (3,):
+        if np.any(boxes <= 0) or not np.all(np.isfinite(boxes)):
+            raise ValueError("Orthorhombic box lengths must be finite and positive")
+        return boxes
     if boxes.shape[-2:] != (3, 3) or not np.all(np.isfinite(boxes)):
         raise ValueError("Box vectors must be finite 3x3 matrices")
     lengths = np.diagonal(boxes, axis1=-2, axis2=-1)
@@ -2059,50 +2042,18 @@ class Trajectory:
                 f"number of beads in trajectory ({all_positions.shape[1]})"
             )
 
-        # 2. Initialize result dictionary
-        results = {}
+        def rg(positions):
+            result = Analyzer.compute_RG(positions, return_components=get_components)
+            if get_components:
+                total, components = result
+                return {"total": total, "components": components}
+            return result
 
-        # 3. Calculate 'general' Rg (all beads)
-        # Forward the get_components flag to the static method
-        results["general"] = Analyzer.compute_RG(
-            all_positions, return_components=get_components
-        )
-
-        # 4. Check if system is Heterogeneous
+        results = {"general": rg(all_positions)}
         unique_types = np.unique(bead_types)
-
-        # If type count is greater than 1, calculate by type
         if len(unique_types) > 1:
-            for t_type in unique_types:
-                # Create Boolean Mask
-                mask = bead_types == t_type
-
-                # Slice positions: [all frames, filtered beads, xyz]
-                subset_positions = all_positions[:, mask, :]
-
-                # Ensure type name is string format as key
-                key_name = str(t_type)
-
-                # 5. Calculate Rg for this type
-                # The return type of Analyzer.compute_RG depends on get_components
-                rg_data = Analyzer.compute_RG(
-                    subset_positions, return_components=get_components
-                )
-
-                # If get_components is True, rg_data is a tuple (total, xyz)
-                # We can store it as a sub-dictionary for better readability
-                if get_components:
-                    total_rg, xyz_rg = rg_data
-                    results[key_name] = {"total": total_rg, "components": xyz_rg}
-                    # Also update "general" to a dict format for structure consistency
-                    if key_name == str(
-                        unique_types[0]
-                    ):  # Only need to format "general" once
-                        gen_total, gen_xyz = results["general"]
-                        results["general"] = {"total": gen_total, "components": gen_xyz}
-                else:
-                    results[key_name] = rg_data
-
+            for label in unique_types:
+                results[str(label)] = rg(all_positions[:, bead_types == label, :])
         return results
 
     def compute_persistent_length_type(
@@ -2110,7 +2061,7 @@ class Trajectory:
         custom_types: Optional[List] = None,
         max_bond_sep: Optional[int] = None,
         boundary_mode: str = 'segment',
-        device: str = 'gpu',
+        device: str = 'auto',
         use_pbc: bool = True,
         positions: Optional[np.ndarray] = None,
         box_vectors: Optional[np.ndarray] = None,
@@ -2118,9 +2069,10 @@ class Trajectory:
         R"""
         Compute persistent length (Lp) classified by particle type.
 
-        Follows the same pattern as ``compute_rg_type``.  Returns the tangent
-        correlation function C(s) and the fitted Lp for the whole chain
-        (``'general'``) and for each bead-type separately.
+        Compute bonds within each topology chain. At separation s, each
+        segment with B bonds contributes B-s tangent pairs to the pooled
+        correlation when s is within its computed range. Fit Lp after pooling.
+        Without topology the bead sequence is treated as one chain.
 
         Persistent length is extracted from the tangent-tangent correlation:
             C(s) = <û_i · û_{i+s}>  ≈  exp(-s·b / Lp)
@@ -2143,7 +2095,7 @@ class Trajectory:
             When these bounds are incompatible (segment too short), C(s) is
             still computed but ``fit_reliable`` is ``False`` and Lp may be
             unreliable.
-        device : str, default ``'gpu'``
+        device : str, default ``'auto'``
             Compute backend passed to ``Analyzer.compute_tangent_correlation``.
             ``'gpu'`` uses CuPy for acceleration (requires CuPy).
         use_pbc : bool, default ``True``
@@ -2154,8 +2106,9 @@ class Trajectory:
             ``self.xyz()``. Useful for providing concatenated coordinates from
             multiple replicas.
         box_vectors : np.ndarray, optional
-            Pre-loaded box vectors. If ``None``, uses ``self.box_vectors``. Useful
-            when providing concatenated coordinates.
+            A constant orthorhombic box or one box per selected frame.
+            For a subset or permutation, pass boxes in the same order as
+            positions. The default is the full trajectory's box array.
         boundary_mode : str, default ``'segment'``
             How to handle type boundaries when computing per-type Lp.
 
@@ -2218,6 +2171,8 @@ class Trajectory:
 
         source_box = box_vectors if box_vectors is not None else self.box_vectors
         box_to_use = source_box if use_pbc else None
+        if box_to_use is not None and np.ndim(box_to_use) == 3 and len(box_to_use) != len(all_positions):
+            raise ValueError("Supply box_vectors for the selected frames or set use_pbc=False")
 
         if custom_types is not None:
             logger.info("Notice: Using custom-defined bead types for Lp calculation.")
@@ -2232,208 +2187,60 @@ class Trajectory:
                 f"number of beads in trajectory ({n_beads})"
             )
 
-        # ============================================================
-        # 2. 'general' — whole chain
-        # ============================================================
-        results = {}
-        results['general'] = Analyzer.compute_tangent_correlation(
-            all_positions,
-            max_s=max_bond_sep,
-            device=device,
-            box_vectors=box_to_use,
-        )
+        if boundary_mode not in {"segment", "exclude_boundary", "include_boundary"}:
+            raise ValueError(f"Unknown boundary_mode {boundary_mode!r}")
+        chains = self._chain_ranges(n_beads)
 
-        # ============================================================
-        # 3. Per-type computation
-        # ============================================================
-        unique_types = np.unique(bead_types)
-
-        if len(unique_types) <= 1:
-            # Homogeneous chain — nothing extra to compute
-            return results
-
-        for t_type in unique_types:
-            key_name = str(t_type)
-
-            # --- Determine bond indices for this type ---
-            segments = self._find_contiguous_segments(bead_types, t_type)
-
-            # Convert bead-level segments to bond-level index lists
-            bond_index_lists = []
-            for seg_start, seg_end in segments:
-                # Bonds in this segment: indices [seg_start, seg_end - 2]
-                # (bond i connects bead i to bead i+1)
-                seg_n_beads = seg_end - seg_start
-                if seg_n_beads < 2:
-                    continue  # need at least 2 beads for 1 bond
-
-                b_start = seg_start
-                b_end = seg_end - 1  # exclusive, bond indices
-
-                # --- Apply boundary_mode trimming ---
-                if boundary_mode == 'exclude_boundary':
-                    # Trim first bond if not at chain start
-                    if seg_start > 0:
-                        b_start += 1
-                    # Trim last bond if not at chain end
-                    if seg_end < n_beads:
-                        b_end -= 1
-                elif boundary_mode == 'include_boundary':
-                    # Extend to include bonds at boundaries (one endpoint matches)
-                    # Left boundary: bond (seg_start - 1) if exists
-                    if seg_start > 0:
-                        b_start -= 1
-                    # Right boundary: bond (seg_end - 1) if exists and < n_beads - 1
-                    if seg_end < n_beads:
-                        b_end += 1
-                elif boundary_mode != 'segment':
-                    raise ValueError(
-                        f"Unknown boundary_mode '{boundary_mode}'. "
-                        f"Choose from 'segment', 'exclude_boundary', 'include_boundary'."
+        def pooled(segments):
+            curves = []
+            for start, stop in segments:
+                bonds = stop - start - 1
+                if bonds > 0:
+                    result = Analyzer.compute_tangent_correlation(
+                        all_positions[:, start:stop], max_s=max_bond_sep,
+                        device=device, box_vectors=box_to_use,
                     )
-
-                if b_end > b_start:
-                    bond_index_lists.append(np.arange(b_start, b_end))
-
-            if not bond_index_lists:
-                # No valid segments for this type
-                results[key_name] = {
-                    'tangent_corr': np.array([1.0]),
-                    'contour_length': np.array([0.0]),
-                    'mean_bond_length': np.nan,
-                    'fit_reliable': False,
-                    'fit_details': "No valid segments.",
+                    curves.append((bonds, result))
+            if not curves:
+                return {
+                    "tangent_corr": np.array([1.0]), "contour_length": np.array([0.0]),
+                    "mean_bond_length": np.nan, "fit_reliable": False,
+                    "fit_details": "No sufficiently long segments.",
                     **Analyzer._empty_persistent_length_fit(),
                 }
-                continue
+            if len(curves) == 1:
+                return curves[0][1]
+            size = max(len(r["tangent_corr"]) for _, r in curves)
+            sums, counts = np.zeros(size), np.zeros(size, dtype=int)
+            for bonds, result in curves:
+                corr = result["tangent_corr"]
+                pairs = bonds - np.arange(len(corr))
+                sums[:len(corr)] += corr * pairs
+                counts[:len(corr)] += pairs
+            mean_length = sum(n * r["mean_bond_length"] for n, r in curves) / counts[0]
+            result = Analyzer._summarize_tangent_correlation(sums / counts, mean_length)
+            if result["fit_reliable"] and not all(r["fit_reliable"] for _, r in curves):
+                result.update(fit_reliable=False, fit_details="Some individual segments were unreliable.")
+            return result
 
-            # --- Compute tangent correlation per segment, then aggregate ---
-            # Strategy: for each contiguous segment, compute C(s) using the
-            #           static method with bond_indices, then weight-average
-            #           across segments by the number of contributing pairs.
-            #
-            # Segment skip criterion:
-            #   A segment with n_bonds bonds yields max_s = n_bonds * 0.5.
-            #   For fit_reliable, we need max_s >= MIN_FIT_POINTS (=10).
-            #   Therefore: n_bonds >= 2 * MIN_FIT_POINTS (=20).
-            #   Shorter segments are skipped to avoid unreliable Lp.
-            MIN_SEG_BONDS = 20  # = 2 * MIN_FIT_POINTS used in Analyzer
-            seg_results = []
-            seg_weights = []  # weight = number of bonds in segment
-
-            for bond_idx in bond_index_lists:
-                seg_len = len(bond_idx)
-                if seg_len < MIN_SEG_BONDS:
-                    continue  # too short for both noise and fit constraints
-
-                seg_res = Analyzer.compute_tangent_correlation(
-                    all_positions,
-                    max_s=max_bond_sep,
-                    bond_indices=bond_idx,
-                    device=device,
-                    box_vectors=box_to_use,
-                )
-                seg_results.append(seg_res)
-                seg_weights.append(seg_len)
-
-            if not seg_results:
-                results[key_name] = {
-                    'tangent_corr': np.array([1.0]),
-                    'contour_length': np.array([0.0]),
-                    'mean_bond_length': np.nan,
-                    'fit_reliable': False,
-                    'fit_details': "All segments too short.",
-                    **Analyzer._empty_persistent_length_fit(),
-                }
-                continue
-
-            # Weighted average of tangent correlation across segments
-            # Pad shorter C(s) arrays with NaN, then do weighted nanmean
-            max_len = max(len(r['tangent_corr']) for r in seg_results)
-            weights_arr = np.array(seg_weights, dtype=float)
-
-            combined_corr = np.full((len(seg_results), max_len), np.nan)
-            for idx, r in enumerate(seg_results):
-                L = len(r['tangent_corr'])
-                combined_corr[idx, :L] = r['tangent_corr']
-
-            # Weighted nanmean along axis 0
-            # For each s, average only over segments that have a value
-            avg_corr = np.zeros(max_len)
-            for s_idx in range(max_len):
-                valid_mask = ~np.isnan(combined_corr[:, s_idx])
-                if np.any(valid_mask):
-                    w = weights_arr[valid_mask]
-                    avg_corr[s_idx] = np.average(
-                        combined_corr[valid_mask, s_idx], weights=w
-                    )
-                else:
-                    avg_corr[s_idx] = np.nan
-
-            # Weighted-average mean bond length
-            mean_bl = np.average(
-                [r['mean_bond_length'] for r in seg_results],
-                weights=weights_arr,
-            )
-
-            # Re-fit Lp from the aggregated C(s)
-            s_vals = np.arange(max_len)
-            contour_length = s_vals * mean_bl
-
-            # Assess reliability based on aggregated correlation
-            MIN_FIT_POINTS = 10
-            fit_reliable = (max_len - 1 >= MIN_FIT_POINTS) # max_len is max_s + 1
-            fit_details = ""
-            if not fit_reliable:
-                fit_details = f"Aggregated max_s={max_len - 1} < {MIN_FIT_POINTS}. "
-
-            if max_len > 1 and avg_corr[1] <= 0:
-                fit_reliable = False
-                fit_details += (
-                    "C(1) <= 0: Chain exhibits local anti-correlation or strong "
-                    "flexibility. WLC model is inapplicable."
-                )
-
-            fit_result = Analyzer._fit_persistent_length_from_corr(
-                avg_corr,
-                mean_bond_length=mean_bl,
-                min_fit_points=MIN_FIT_POINTS,
-            )
-
-            if fit_result['fit_n_points'] < 2:
-                if fit_reliable:
-                    fit_reliable = False
-                    fit_details += "Not enough positive C(s) data points for fitting."
-            elif not np.isfinite(fit_result['Lp']):
-                if fit_reliable:
-                    fit_reliable = False
-                    fit_details += "Persistent length fit produced a non-finite result."
-            elif fit_result['fit_slope'] >= 0:
-                if fit_reliable:
-                    fit_reliable = False
-                    fit_details += "Non-decaying correlation (slope >= 0)."
-            elif fit_reliable and fit_result['r_squared'] < 0.8:
-                fit_reliable = False
-                fit_details += f"Poor exponential fit (R^2 = {fit_result['r_squared']:.2f})."
-
-            # Aggregated fit_reliable: also check if any individual segment failed to be reliable
-            all_reliable = all(r['fit_reliable'] for r in seg_results)
-            if fit_reliable and not all_reliable:
-                fit_reliable = False
-                fit_details += "Some individual segments were unreliable."
-
-            if fit_reliable and not fit_details:
-                fit_details = "Fit is reliable."
-
-            results[key_name] = {
-                'tangent_corr': avg_corr,
-                'contour_length': contour_length,
-                'mean_bond_length': mean_bl,
-                'fit_reliable': fit_reliable,
-                'fit_details': fit_details.strip(),
-                **fit_result,
-            }
-
+        results = {"general": pooled(chains)}
+        labels = np.unique(bead_types)
+        if len(labels) > 1:
+            for label in labels:
+                segments = []
+                for lo, hi in chains:
+                    for start, stop in self._find_contiguous_segments(bead_types[lo:hi], label):
+                        if stop - start < 2:
+                            continue
+                        start, stop = lo + start, lo + stop
+                        if boundary_mode == "exclude_boundary":
+                            start, stop = start + int(start > lo), stop - int(stop < hi)
+                        elif boundary_mode == "include_boundary":
+                            start, stop = max(lo, start - 1), min(hi, stop + 1)
+                        # Preserve the established minimum for type-specific fits.
+                        if stop - start - 1 >= 20:
+                            segments.append((start, stop))
+                results[str(label)] = pooled(segments)
         return results
 
     @staticmethod
@@ -2501,31 +2308,27 @@ class Trajectory:
         box_lengths = _orthorhombic_lengths(subset_boxes)[:, np.asarray(xyz_cols)]
         return coords_unwrapped % box_lengths[:, np.newaxis, :]
 
+    def _chain_ranges(self, n_beads):
+        """Return half-open chain ranges in OpenMM topology order."""
+        if self.topology is None:
+            return [(0, n_beads)]
+        if self.topology.getNumAtoms() != n_beads:
+            raise ValueError("Topology particle count must match trajectory")
+        ends = np.cumsum([0] + [length for _, length in self.chain_info])
+        return list(zip(ends[:-1], ends[1:]))
+
     def check_if_wrapped(self):
-        """
-        Check if the trajectory contains breaks due to Periodic Boundary Conditions (PBC).
-        Principle: Calculate distances between adjacent beads. If distances are close to the box size, wrapping has occurred.
-        """
-        # Get coordinates of the first frame (N, 3)
+        """Warn if a bond in the first frame crosses a minimum-image boundary."""
+        if self.box_vectors is None or not len(self.box_vectors):
+            logger.info("Cannot check wrapping without periodic box vectors.")
+            return
         coords = self.xyz(frames=[0, 1, 1])[0]
-
-        # Calculate adjacent bead distances: ||r_{i+1} - r_i||
-        diffs = coords[1:] - coords[:-1]
-        dists = np.linalg.norm(diffs, axis=1)
-
-        logger.info(f"Max bond distance: {np.max(dists):.4f}")
-        logger.info(f"Mean bond distance: {np.mean(dists):.4f}")
-
-        # Assume normal bond length is around 1.0. Large values indicate the trajectory is wrapped.
-        if np.max(dists) > 10.0:  # Threshold set to, e.g., 10 times the bond length
-            logger.warning(
-                "Extremely large bond distance detected! Data appears to be Wrapped."
-            )
-            logger.warning("Direct Rg calculation will be incorrect! Must Unwrap first.")
-        else:
-            logger.info(
-                "Max bond distance is normal. Data appears to be Unwrapped (continuous) or the system has not crossed boundaries."
-            )
+        boxes = np.asarray(self.box_vectors)
+        half_box = _orthorhombic_lengths(boxes[0] if boxes.ndim == 3 else boxes) / 2
+        for lo, hi in self._chain_ranges(len(coords)):
+            if np.any(np.abs(np.diff(coords[lo:hi], axis=0)) > half_box):
+                logger.warning("A bond exceeds half the box along an axis. Data may be wrapped.")
+                return
 
     def get_distance_distribution_by_separation_and_type(
         self, 
@@ -2536,18 +2339,17 @@ class Trajectory:
         sampling_step: int = 1,
         batch_size: int = 1000,
         wrapped: bool = False,
-        device: str = 'gpu'  
+        device: str = 'auto'
     ) -> Dict[str, np.ndarray]:
         """Distances at contour separation s, within each topology chain.
 
         Frame bounds select ordinal positions once. With wrapped=True, distances
         use the minimum image of the selected orthorhombic boxes. Without native
-        topology the particle array is treated as one linear chain; chain order
-        is also used for rings (no shortest-ring-distance convention is implied).
+        topology the particle array is treated as one linear chain. Rings use
+        chain order without the shortest-ring-distance convention.
         """
         frames = [start_frame, end_frame, sampling_step]
-        if device.lower() not in {"cpu", "gpu"}:
-            raise ValueError("device must be 'cpu' or 'gpu'")
+        use_gpu = Analyzer._check_platform(device)
         if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         xyz = self.xyz(frames=frames)
@@ -2565,18 +2367,13 @@ class Trajectory:
             boxes = _orthorhombic_lengths(self.box_vectors[list(self._frame_positions(frames))])
         if not len(xyz):
             return {}
-        if self.topology is None:
-            chains = [np.arange(self.n_beads)]
-        else:
-            if self.topology.getNumAtoms() != self.n_beads:
-                raise ValueError("Topology particle count must match trajectory")
-            chains = [np.array([a.index for a in c.atoms()]) for c in self.topology.chains()]
-        pairs = [(chain[:-s], chain[s:]) for chain in chains if len(chain) > s]
+        pairs = [(np.arange(lo, hi - s), np.arange(lo + s, hi))
+                 for lo, hi in self._chain_ranges(self.n_beads) if hi - lo > s]
         if not pairs:
             return {}
         i = np.concatenate([pair[0] for pair in pairs])
         j = np.concatenate([pair[1] for pair in pairs])
-        xp = cp if device.lower() == 'gpu' and CUPY_AVAILABLE else np
+        xp = cp if use_gpu else np
         return self._calc_distances_worker(xyz, bead_types, i, j, batch_size, boxes, xp)
 
     @staticmethod
@@ -2623,10 +2420,6 @@ def close_trajectory(traj_instance):
 
 def save_pdb(chrom_dyn_obj, **kwargs):
 
-    if chrom_dyn_obj.output_dir is None:
-        chrom_dyn_obj.logger.warning("Output directory not set. Cannot save PDB.")
-        return
-
     filename = kwargs.get(
         "filename",
         os.path.join(
@@ -2668,6 +2461,7 @@ def save_pdb(chrom_dyn_obj, **kwargs):
     positions = state.getPositions(asNumpy=True).value_in_unit(unit.angstrom)
     topology = chrom_dyn_obj.topology  # OpenMM Topology
 
+    Path(filename).parent.mkdir(parents=True, exist_ok=True)
     with open(filename, "w") as pdb_file:
         pdb_file.write(f"TITLE     {chrom_dyn_obj.name}\n")
         if PBC:
