@@ -27,6 +27,10 @@ See [Contribution history](CONTRIBUTIONS.md) for the original-main baseline, the
 
 ## Maintenance reports
 
+The [15 December review](UPDATE_REPORT_2026-12-15.md) covers equilibration
+checks, full-gradient compatibility and the new potential defaults. It includes
+test results and timings for CNDB reads and Hi-C diagonal means.
+
 The 2 December 2026 update uses chain topology to correct Hi-C normalization and
 persistence length. It also preserves distance precision in Hi-C calculations,
 reports one energy column per force group, and reduces full CNDB read time from
