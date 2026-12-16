@@ -18,6 +18,14 @@
 
 ## Verification
 
+The animation checks render a full frame on an Agg canvas before comparing per-bead RGB values and marker sizes. This avoids reading an unprojected 3D collection after pyplot closes the figure. The ten visualization checks pass on Matplotlib 3.10.9 and 3.11.2.
+
+Run the same subset from the repository root with the test dependencies installed.
+
+```bash
+python -m pytest -q tests/test_hetero_analysis_viz.py tests/test_trajectory_frame_selection.py -k "animation or visualization"
+```
+
 The Windows suite passed all 304 tests with GPU comparisons enabled. A two-bead OpenMM Reference case detected both injected outliers across six combinations of reporting mode and force-field file output. A five-frame CNDB test verifies the contact average and full parameter update.
 
 | Local comparison | Earlier implementation | Selected implementation | Check |
