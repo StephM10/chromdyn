@@ -12,7 +12,10 @@ from openmm import System, State
 from openmm.app import Topology
 import openmm.unit as unit
 from openmm import CMMotionRemover, BrownianIntegrator, CustomExternalForce
-from .integrators import ActiveBrownianIntegrator, ActiveBrownianIntegratorLegacy, ActiveLangevinIntegrator
+from .integrators import (
+    ActiveBrownianIntegrator, ActiveBrownianIntegratorLegacy, ActiveLangevinIntegrator,
+    MultiTemperatureActiveBrownianIntegrator,
+)
 import os
 from datetime import datetime
 from .utilities import LogManager
@@ -242,6 +245,11 @@ class StabilityReporter:
         if hasattr(integrator, "getTemperature"):
             temperature = integrator.getTemperature().value_in_unit(unit.kelvin)
             kbT = 0.008314*temperature
+        elif isinstance(integrator, MultiTemperatureActiveBrownianIntegrator):
+            # Potential energy is monitored per particle, so average over
+            # particles and Cartesian components. Explicit scales skip this read.
+            if self.reference_energy is None:
+                kbT = np.mean(integrator.getPerDofVariableByName("kbT"))
         elif isinstance(integrator, self._ACTIVE_INTEGRATORS):
             kbT = integrator.getGlobalVariableByName("kbT")
             temperature = kbT/0.008314

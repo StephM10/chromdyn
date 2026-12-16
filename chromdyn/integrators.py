@@ -37,6 +37,7 @@ class IntegratorManager:
         "brownian",
         "active-langevin",
         "active-brownian",
+        "multi-temperature-active-brownian",
     ]  # List of supported integrators
     DEFAULT_PARAMS = {
         "temperature": 300.0,
@@ -127,9 +128,11 @@ class IntegratorManager:
                     self.temperature, self.friction, self.timestep, advance_time=self.advance_time
                 )
 
-            elif integrator == "active-brownian":
+            elif integrator in ("active-brownian", "multi-temperature-active-brownian"):
+                brownian = (ActiveBrownianIntegrator if integrator == "active-brownian"
+                            else MultiTemperatureActiveBrownianIntegrator)
                 self.logger.info(
-                    f"Active BrownianIntegrator: temperature={self.temperature} | friction={self.friction} | timestep={self.timestep}"
+                    f"{brownian.__name__}: temperature={self.temperature} | friction={self.friction} | timestep={self.timestep}"
                 )
                 self.logger.info("Initialized active parameters: F=0.0 and t_corr=1.0.")
                 self.logger.info(
@@ -137,7 +140,7 @@ class IntegratorManager:
                 )
                 # self.logger.info("integrator.setPerDofVariableByName('t_corr', [Vec3(t,t,t) for t in tau_list]).")
                 self.is_active = True
-                return ActiveBrownianIntegrator(
+                return brownian(
                     self.temperature,
                     self.friction,
                     self.timestep,
@@ -175,6 +178,8 @@ class ActiveBrownianIntegrator(CustomIntegrator):
     used in the most recent position update, before constraints.
     """
 
+    _thermal_energy_per_dof = False
+
     def __init__(
         self,
         temperature=120.0,
@@ -191,7 +196,6 @@ class ActiveBrownianIntegrator(CustomIntegrator):
         self._validate_scalar("timestep", self.getStepSize().value_in_unit(unit.picosecond))
         self._validate_scalar("friction", collision_rate)
         self._validate_scalar("correlation time", corr_time)
-        self._validate_scalar("temperature", temperature, allow_zero=True)
         self.precompute_coefficients = precompute_coefficients
         self._coefficient_cache_ready = False
 
@@ -199,7 +203,7 @@ class ActiveBrownianIntegrator(CustomIntegrator):
         # by a time-dependent force such as OscillatoryTweezer.
         self.advance_time_flag = advance_time
         self.store_unconstrained_positions = store_unconstrained_positions
-        self.addGlobalVariable("kbT", 0.008314 * temperature)
+        self.temperature = self._initialize_temperature(temperature)
         self.addGlobalVariable("g", collision_rate)
         self.addPerDofVariable("t_corr", corr_time)
         self.addPerDofVariable("p", 0)
@@ -207,11 +211,13 @@ class ActiveBrownianIntegrator(CustomIntegrator):
         self.setConstraintTolerance(constraint_tolerance)
         self.collisionRate = collision_rate
         self.corrTime = corr_time
-        self.temperature = temperature
 
         if self.precompute_coefficients:
             self.addGlobalVariable("bd_drift", 0)
-            self.addGlobalVariable("bd_noise", 0)
+            if self._thermal_energy_per_dof:
+                self.addPerDofVariable("bd_noise", 0)
+            else:
+                self.addGlobalVariable("bd_noise", 0)
             self.addPerDofVariable("ou_decay", 0)
             self.addPerDofVariable("ou_noise", 0)
             self.refresh_coefficients()
@@ -241,6 +247,11 @@ class ActiveBrownianIntegrator(CustomIntegrator):
         if self.advance_time_flag:
             self.addComputeGlobal("t", "t + dt")
 
+    def _initialize_temperature(self, temperature):
+        self._validate_scalar("temperature", temperature, allow_zero=True)
+        self.addGlobalVariable("kbT", 0.008314 * temperature)
+        return temperature
+
     def refresh_coefficients(self):
         """Refresh cached coefficients without changing positions or OU state.
 
@@ -252,14 +263,15 @@ class ActiveBrownianIntegrator(CustomIntegrator):
             return
         dt = self.getStepSize().value_in_unit(unit.picosecond)
         g = self.getGlobalVariableByName("g")
-        kbT = self.getGlobalVariableByName("kbT")
+        kbT = (np.asarray(self.getPerDofVariableByName("kbT"), dtype=float)
+               if self._thermal_energy_per_dof else self.getGlobalVariableByName("kbT"))
         tau = np.asarray(self.getPerDofVariableByName("t_corr"), dtype=float)
         amplitude = np.asarray(self.getPerDofVariableByName("F_act"), dtype=float)
         if not np.isfinite(dt) or dt <= 0:
             raise ValueError("Brownian timestep must be finite and positive")
         if not np.isfinite(g) or g <= 0:
             raise ValueError("Brownian friction g must be finite and positive")
-        if not np.isfinite(kbT) or kbT < 0:
+        if not np.all(np.isfinite(kbT) & (kbT >= 0)):
             raise ValueError("Brownian kbT must be finite and nonnegative")
         if not np.all(np.isfinite(tau)) or np.any(tau <= 0):
             raise ValueError("Active correlation times must be finite and positive")
@@ -272,7 +284,11 @@ class ActiveBrownianIntegrator(CustomIntegrator):
         super().setPerDofVariableByName("ou_decay", [Vec3(*row) for row in decay])
         super().setPerDofVariableByName("ou_noise", [Vec3(*row) for row in noise])
         super().setGlobalVariableByName("bd_drift", float(dt / g))
-        super().setGlobalVariableByName("bd_noise", float(np.sqrt(2 * kbT * dt / g)))
+        thermal_noise = np.sqrt(2 * kbT * dt / g)
+        if self._thermal_energy_per_dof:
+            super().setPerDofVariableByName("bd_noise", [Vec3(*row) for row in thermal_noise])
+        else:
+            super().setGlobalVariableByName("bd_noise", float(thermal_noise))
 
     def set_activity(self, F_seq, tau_seq):
         """Set particle activity and refresh once after both inputs are updated."""
@@ -337,6 +353,54 @@ class ActiveBrownianIntegrator(CustomIntegrator):
         self._validate_global_parameter(name, value)
         super().setGlobalVariableByName(name, value)
         self._refresh_after_parameter_change(name)
+
+
+class MultiTemperatureActiveBrownianIntegrator(ActiveBrownianIntegrator):
+    """Active Brownian dynamics with a scalar or one temperature in kelvin per bead.
+
+    A scalar broadcasts to every bead. A sequence follows the System particle
+    order and must match its particle count. Use ``validate_particle_count``
+    before attaching this integrator to an OpenMM Context directly.
+    """
+
+    _thermal_energy_per_dof = True
+
+    def _initialize_temperature(self, temperature):
+        temperatures = np.asarray(temperature, dtype=float)
+        if temperatures.ndim > 1 or temperatures.size == 0:
+            raise ValueError("Temperature must be a scalar or a non-empty 1-D sequence")
+        if not np.all(np.isfinite(temperatures) & (temperatures >= 0)):
+            raise ValueError("Temperatures must be finite and nonnegative")
+
+        self.uses_per_particle_temperature = temperatures.ndim == 1
+        if not self.uses_per_particle_temperature:
+            temperature = float(temperatures)
+            self.addPerDofVariable("kbT", 0.008314 * temperature)
+            return temperature
+
+        self.addPerDofVariable("kbT", 0)
+        self.setPerDofVariableByName(
+            "kbT", [Vec3(kbT, kbT, kbT) for kbT in 0.008314 * temperatures]
+        )
+        return tuple(temperatures.tolist())
+
+    def validate_particle_count(self, num_particles):
+        """Ensure an explicit temperature sequence has one entry per bead."""
+        # OpenMM broadcasts a single per-DOF value at Context creation.
+        if self.uses_per_particle_temperature and len(self.temperature) != num_particles:
+            raise ValueError(
+                f"Temperature sequence length ({len(self.temperature)}) "
+                f"must match num_particles ({num_particles})"
+            )
+
+    @staticmethod
+    def _validate_per_dof_parameter(name, values):
+        if name == "kbT":
+            energy = np.asarray(values, dtype=float)
+            if not np.all(np.isfinite(energy) & (energy >= 0)):
+                raise ValueError("Brownian kbT must be finite and nonnegative")
+        else:
+            _validate_active_parameter(name, values)
 
 
 class ActiveLangevinIntegrator(CustomIntegrator):

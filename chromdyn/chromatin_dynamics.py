@@ -16,7 +16,7 @@ import openmm.unit as unit
 from numpy.typing import NDArray
 from importlib import metadata
 from .platforms import PlatformManager
-from .integrators import IntegratorManager
+from .integrators import IntegratorManager, MultiTemperatureActiveBrownianIntegrator
 from .forcefield import ForceFieldManager
 from .utilities import config_generator, LogManager
 from .reporters import SaveStructure, StabilityReporter, EnergyReporter, ForceFieldReporter
@@ -114,7 +114,7 @@ class ChromatinDynamics:
             ]
         ] = None,
         integrator: str = "langevin",
-        temperature: float = 120.0,
+        temperature: Union[float, List[float], NDArray] = 120.0,
         timestep: float = 0.01,
         friction: float = 0.1,
         save_pos: bool = True,
@@ -141,8 +141,12 @@ class ChromatinDynamics:
         by default; explicit activity and integrator parameter setters refresh
         them automatically. Set store_thermal_kick to retain the applied per-DOF
         thermal displacement of the last active-Brownian step in thermal_kick.
-        ``friction`` is inverse-time gamma except for active-brownian, which
-        uses physical drag g directly (g=m*gamma). See NUMERICAL_NOTES.md.
+        Both active Brownian integrators use physical drag g=m*gamma.
+        For ``integrator="multi-temperature-active-brownian"``, supply one
+        temperature in kelvin or a sequence in system particle order, e.g.
+        ``temperature=[100., 200.]`` for two beads. Each Cartesian thermal
+        increment has variance 2*kB*T_i*dt/g before constraints. The default
+        stability scale is 1.5 times the mean thermal energy kB*T_i.
         ``stability_reference_energy`` optionally supplies the positive energy
         per particle (kJ/mol) used by dimensionless stability thresholds.
         ``stability_seed`` seeds velocity resets only. Use a distinct seed per replica.
@@ -177,15 +181,19 @@ class ChromatinDynamics:
             store_thermal_kick=store_thermal_kick,
         )
 
+        dynamics = self.integrator_manager.integrator
+        if isinstance(dynamics, MultiTemperatureActiveBrownianIntegrator):
+            dynamics.validate_particle_count(self.system.getNumParticles())
+
         if stability_check:
             StabilityReporter.validate_reference(
-                self.integrator_manager.integrator, stability_reference_energy
+                dynamics, stability_reference_energy
             )
 
         self.simulation = Simulation(
             self.topology,
             self.system,
-            self.integrator_manager.integrator,
+            dynamics,
             self.platform_manager.get_platform(),
         )
 
