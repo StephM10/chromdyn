@@ -29,6 +29,17 @@ from ._backend import (
 logger = logging.getLogger(__name__)
 
 
+def _type_result_labels(labels):
+    """Reserve the whole-system key only in flat per-type result dictionaries."""
+    labels = np.asarray(labels)
+    if any(label in ("general", b"general") for label in labels):
+        raise ValueError(
+            "'general' is reserved for whole-system results. "
+            "Rename the bead type in the analysis input."
+        )
+    return labels
+
+
 class Analyzer:
     """
     Analyzer for geometric/topological properties of curves:
@@ -917,7 +928,7 @@ class Analyzer:
         """Shared CPU/GPU implementation of VACF."""
         logger.info("Calculating VACF on %s...", "GPU" if use_gpu else "CPU")
         xp = cp if use_gpu else np
-        bead_types_arr = np.asarray(bead_types)
+        bead_types_arr = _type_result_labels(bead_types)
         type_indices = {
             utype: np.where(bead_types_arr == utype)[0]
             for utype in np.unique(bead_types_arr)
@@ -2090,15 +2101,10 @@ class Trajectory:
                         - 'components': np.ndarray of shape (T, 3)
         """
 
+        bead_types = _type_result_labels(self.chrom_seq if custom_types is None else custom_types)
         # 1. Get coordinates and sequence from SELF
         # Dimension: (T, N, 3)
         all_positions = np.asarray(self.xyz(frames=[0, None, 1], bead_selection=None))
-
-        if custom_types is not None:
-            logger.info("Notice: Using custom-defined bead types for Rg calculation.")
-            bead_types = np.asarray(custom_types)
-        else:
-            bead_types = np.asarray(self.chrom_seq)
 
         if bead_types.shape[0] != all_positions.shape[1]:
             raise ValueError(
@@ -2224,6 +2230,7 @@ class Trajectory:
         """
 
         # ============================================================
+        bead_types = _type_result_labels(self.chrom_seq if custom_types is None else custom_types)
         # 1. Load coordinates & types
         # ============================================================
         box_to_use = box_vectors if use_pbc else None
@@ -2238,12 +2245,6 @@ class Trajectory:
 
         if box_to_use is not None and np.ndim(box_to_use) == 3 and len(box_to_use) != len(all_positions):
             raise ValueError("Supply box_vectors for the selected frames or set use_pbc=False")
-
-        if custom_types is not None:
-            logger.info("Notice: Using custom-defined bead types for Lp calculation.")
-            bead_types = np.asarray(custom_types)
-        else:
-            bead_types = np.asarray(self.chrom_seq)
 
         n_beads = all_positions.shape[1]
         if bead_types.shape[0] != n_beads:
