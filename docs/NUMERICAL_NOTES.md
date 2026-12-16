@@ -204,6 +204,25 @@ evaluation of weak contacts. Coordinate rounding and accumulation over
 many frames contribute separate errors. When `p` is supplied, the original
 power law overrides both functions for `r > rc`.
 
+### CUDA validation example
+
+For a reproducible input, use `np.random.default_rng(42).normal(0, 2, (300, 600, 3))`,
+`mu=rc=2`, no power-law tail and no periodic box. Timings below are medians
+of five interleaved runs after warm-up on one GPU, including host centering
+and transfers, excluding file I/O. Errors compare raw maps with the previous
+FP64 CUDA implementation on the same frames.
+
+| Implementation | Time | Maximum absolute difference |
+| --- | ---: | ---: |
+| FP64 tanh | 320 ms | reference |
+| FP32 tanh | 121 ms | 1.20e-7 |
+| FP32 sigmoid | 131 ms | 1.17e-7 |
+
+Translating every coordinate by 1e8 changed the FP32 tanh map by at most
+5.22e-8. A separate 20,000-frame, six-bead test showed a maximum absolute
+difference of 1.53e-6 or less for both FP32 paths against a CPU FP64
+reference. These examples describe the tested cases, not a general error bound.
+
 ## Distribution scope
 
 Package discovery includes only `chromdyn` and its subpackages. CI validates the
