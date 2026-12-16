@@ -296,6 +296,7 @@ def test_ambiguous_type_pairs_fail_explicitly(tmp_path):
 
 def test_animation_uses_per_bead_marker_sizes_on_first_frame(tmp_path):
     import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
     from chromdyn.visualization import visualize_animation
 
     gen = TopologyGenerator()
@@ -310,7 +311,7 @@ def test_animation_uses_per_bead_marker_sizes_on_first_frame(tmp_path):
     traj = Trajectory(path)
     try:
         anim = visualize_animation(traj, r=np.array([.04, .05, .06]))
-        anim._fig.canvas.draw()
+        FigureCanvasAgg(anim._fig).draw()
         sizes = np.sort(anim._fig.axes[0].collections[0].get_sizes())
         np.testing.assert_allclose(sizes / sizes[0], np.array([4, 5, 6])**2 / 16)
     finally:

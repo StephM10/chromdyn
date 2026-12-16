@@ -4,6 +4,7 @@ import os
 import matplotlib
 matplotlib.use('Agg') # Use non-interactive backend for testing
 
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from chromdyn.traj_utils import Analyzer
 from chromdyn.visualization import visualize
 
@@ -97,7 +98,8 @@ def test_animation_chain_colors(colors):
     traj.topology = gen.topology
     anim = visualize_animation(traj, colors=colors)
     collection = anim._fig.axes[0].collections[0]
-    anim._fig.canvas.draw()
+    # A closed pyplot figure can have a non-rendering base canvas on Matplotlib 3.11.
+    FigureCanvasAgg(anim._fig).draw()
     # Matplotlib orders 3-D points by depth on draw.
     rgb = collection.get_facecolors()[:, :3]
     np.testing.assert_allclose(rgb[np.argsort(rgb[:, 0])], [[0, 0, 1], [0, 0, 1], [1, 0, 0]])
@@ -108,7 +110,7 @@ def test_animation_save_errors_are_visible(tmp_path, monkeypatch):
     from chromdyn.visualization import visualize_animation
 
     def fail(animation, *args, **kwargs):
-        animation._fig.canvas.draw()
+        FigureCanvasAgg(animation._fig).draw()
         raise OSError("encoder failed")
 
     monkeypatch.setattr(FuncAnimation, "save", fail)
@@ -145,5 +147,5 @@ def test_animation_wrapping_requires_both_flags(pbc, wrap):
 
     traj.xyz_wrapped = wrapped
     anim = visualize_animation(traj, PBC=pbc, wrap=wrap)
-    anim._fig.canvas.draw()
+    FigureCanvasAgg(anim._fig).draw()
     assert bool(calls) == (pbc and wrap)
