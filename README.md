@@ -68,10 +68,15 @@ For visualization and regression tests, install the test extra:
 pip install -e ".[test]"
 ```
 
-To install Leren's maintained fork, clone its main branch before installation.
+In the [maintained fork](https://github.com/StephM10/chromdyn), development
+starts on [update_v_0.2](https://github.com/StephM10/chromdyn/tree/update_v_0.2).
+The fork's `main` branch advances by fast-forward to tested commits from that
+branch. To install the tested version, run
 
 ```bash
 git clone --branch main https://github.com/StephM10/chromdyn.git
+cd chromdyn
+python -m pip install -e .
 ```
 
 The versions on PyPI, upstream main, and fork main may differ.

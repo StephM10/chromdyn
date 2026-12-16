@@ -13,6 +13,7 @@ from openmm.app import Topology
 from .utilities import LogManager
 from .topology import _read_contour_table, _topology_contours
 from .traj_utils import Trajectory, _sorted_frame_keys, _orthorhombic_lengths
+from scipy.linalg import toeplitz
 from scipy.ndimage import median_filter, uniform_filter
 
 # from sklearn.preprocessing import normalize
@@ -161,22 +162,13 @@ class HiCManager:
         Returns:
             np.ndarray: Averaged Hi-C contact matrix.
         """
+        mat = np.asarray(mat)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+            raise ValueError("Expected a square contact matrix")
         dtype = mat.dtype if np.issubdtype(mat.dtype, np.inexact) else np.float64
-        avg_mat = np.empty_like(mat, dtype=dtype)
-        n = mat.shape[0]
-
-        # Loop through each diagonal of the matrix
-        for i in range(n):
-            # Normalize diagonal values by the average frequency and add to avg_mat
-            avg_val = np.nanmean(np.diag(mat, k=i))
-            idx = np.arange(n - i)
-            # Set the upper diagonal
-            avg_mat[idx, idx + i] = avg_val
-            # Set the lower diagonal if not the main diagonal
-            if i > 0:
-                avg_mat[idx + i, idx] = avg_val
-
-        return avg_mat
+        means = np.array([np.nanmean(mat.diagonal(k)) for k in range(len(mat))], dtype=dtype)
+        # Supply both axes so the lower triangle mirrors the upper exactly.
+        return toeplitz(means, means)
 
     def update_kth_neighbor(self, matrix, k, val):
         res = matrix.copy()

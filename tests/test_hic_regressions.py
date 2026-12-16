@@ -334,6 +334,26 @@ def test_integer_contact_diagonal_averages_keep_fraction():
     assert result[0, 1] == result[2, 1] == 1.5
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.float32, np.float64])
+def test_flat_matrix_matches_upper_diagonal_means(dtype):
+    rng = np.random.default_rng(42)
+    # Deliberately asymmetric to check which triangle supplies the means.
+    mat = rng.integers(0, 10, size=(16, 16)).astype(dtype)[::2, ::2]
+    if np.issubdtype(dtype, np.floating):
+        mat[1, 3] = np.nan
+    means = np.array([np.nanmean(np.diag(mat, k)) for k in range(len(mat))])
+    expected = means[np.abs(np.subtract.outer(np.arange(len(mat)), np.arange(len(mat))))]
+    result = manager().get_flat_matrix(mat)
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_flat_matrix_handles_empty_and_rejects_rectangular_input():
+    assert manager().get_flat_matrix(np.empty((0, 0))).shape == (0, 0)
+    with pytest.raises(ValueError, match="square"):
+        manager().get_flat_matrix(np.ones((2, 3)))
+
+
 def test_empty_contact_rows_do_not_poison_nonempty_rows():
     mat = np.ones((6, 6))
     mat[2, :] = mat[:, 2] = 0
