@@ -11,10 +11,25 @@ import h5py
 from pathlib import Path
 from .hic_utils import HiCManager
 
-hicman = HiCManager()
-
-
 class EnergyLandscapeOptimizer:
+    _MOMENTS = {
+        "adam": ("m_dw", "v_dw"), "nadam": ("m_dw", "v_dw"),
+        "rmsprop": ("v_dw",), "adagrad": ("G_dw",), "sgd": (),
+    }
+    VALID_METHODS = frozenset(_MOMENTS)
+
+    @classmethod
+    def _validate_method(cls, method: str) -> str:
+        if not isinstance(method, str):
+            raise ValueError(
+                f"Unsupported optimization method '{method}'. Choose from {sorted(cls.VALID_METHODS)}."
+            )
+        normalized = method.lower()
+        if normalized not in cls.VALID_METHODS:
+            raise ValueError(
+                f"Unsupported optimization method '{method}'. Choose from {sorted(cls.VALID_METHODS)}."
+            )
+        return normalized
 
     def __init__(
         self,
@@ -35,17 +50,19 @@ class EnergyLandscapeOptimizer:
         Initializes the Energy Landscape Optimizer with given hyperparameters and learning rate scheduler.
 
         Parameters:
-            mu, rc: Model hyperparameters.
-            method: Optimizer method, e.g., "adam", "nadam", "rmsprop", "adagrad", "sgd".
+            method: "adam", "nadam", "rmsprop", "adagrad" or "sgd".
+                "sgd" applies the entire supplied gradient once per iteration.
+                Simulation sampling is performed before this update.
             eta: Initial learning rate.
-            beta1, beta2, epsilon: Adam-related hyperparameters.
+            beta1, beta2, epsilon: Adam/Nadam hyperparameters. RMSProp uses
+                beta1 as its squared-gradient decay rho (existing convention).
             it: Initial iteration counter.
-            error_pca_weight: Weight for regularizing error using PCA.
             scheduler: Type of learning rate scheduler ("none", "step", "cosine", or "exponential").
             scheduler_decay: Decay factor (used as lambda for exponential decay, or decay factor for step decay).
             scheduler_step: Number of iterations per step decay.
             scheduler_eta_min: Minimum learning rate for the cosine scheduler.
-            scheduler_T_max: Total iterations for cosine annealing.
+            scheduler_T_max: Iteration of the first cosine minimum. The cosine
+                continues past this point; it is not clamped to eta_min.
         """
         self.beta1 = beta1
         self.beta2 = beta2
@@ -53,7 +70,7 @@ class EnergyLandscapeOptimizer:
         self.eta0 = eta  # Store the initial learning rate
         self.eta = eta  # Current learning rate
         self.t = int(it)
-        self.method = method.lower()
+        self.method = self._validate_method(method)
         self.opt_params = None
         self.phi_exp = None  # Experimental Hi-C data
         self.force_field = None
@@ -109,7 +126,7 @@ class EnergyLandscapeOptimizer:
             raise ValueError("Experimental HiC input is NOT symmetric.")
 
         if filter != "None":
-            hic_mat = hicman.filter_matrix(hic_mat, method=filter)
+            hic_mat = HiCManager().filter_matrix(hic_mat, method=filter)
         # Apply cutoffs to remove noise
         hic_mat = np.clip(hic_mat, a_min=cutoff_low, a_max=cutoff_high)
 
@@ -151,16 +168,7 @@ class EnergyLandscapeOptimizer:
 
     def init_optimization_params(self) -> None:
         """Initializes optimization parameters for different optimizers."""
-        self.opt_params = {}
-        shape = self.phi_exp.shape
-
-        if self.method in {"adam", "nadam"}:
-            self.opt_params["m_dw"] = np.zeros(shape)
-            self.opt_params["v_dw"] = np.zeros(shape)
-        elif self.method == "rmsprop":
-            self.opt_params["v_dw"] = np.zeros(shape)
-        elif self.method == "adagrad":
-            self.opt_params["G_dw"] = np.zeros(shape)
+        self.opt_params = {name: np.zeros(self.phi_exp.shape) for name in self._MOMENTS[self.method]}
 
     def update_step(self, grad: np.ndarray, lambda_t: np.ndarray) -> np.ndarray:
         """Performs an optimization step based on the selected method, updating the learning rate if a scheduler is used."""
@@ -177,8 +185,16 @@ class EnergyLandscapeOptimizer:
             v_dw_corr = self.opt_params["v_dw"] / (1 - self.beta2**self.t)
 
             if self.method == "nadam":
+                # Dozat (2015), "Incorporating Nesterov Momentum into Adam",
+                # Algorithm 8: https://cs229.stanford.edu/proj2015/054_report.pdf
+                # Constant momentum mu_t=beta1: the lookahead moment uses
+                # 1-beta1^(t+1), while the current gradient uses 1-beta1^t.
+                # No momentum warm-up schedule is applied.
                 lookahead_gradient = (1 - self.beta1) * grad / (1 - self.beta1**self.t)
-                m_dw_corr += lookahead_gradient
+                m_dw_corr = (
+                    self.beta1 * self.opt_params["m_dw"] / (1 - self.beta1**(self.t+1))
+                    + lookahead_gradient
+                )
 
             w = lambda_t - self.eta * m_dw_corr / (np.sqrt(v_dw_corr) + self.epsilon)
 
@@ -197,6 +213,10 @@ class EnergyLandscapeOptimizer:
 
         elif self.method == "sgd":
             w = lambda_t - self.eta * grad
+        else:
+            raise ValueError(
+                f"Unsupported optimization method '{self.method}'. Choose from {sorted(self.VALID_METHODS)}."
+            )
 
         self.save_optimization_params()
         self.t += 1
@@ -211,14 +231,24 @@ class EnergyLandscapeOptimizer:
         return gt
 
     def set_opt_method(self, method: str) -> None:
-        self.method = method.lower()
+        method = self._validate_method(method)
+        if self.opt_params is not None and not set(self._MOMENTS[method]).issubset(self.opt_params):
+            if self.t == 1 and self.phi_exp is not None and not self.opt_params:
+                self.opt_params = {name: np.zeros(self.phi_exp.shape) for name in self._MOMENTS[method]}
+            else:
+                raise ValueError(f"{method} requires missing moments. Start a new optimizer or load its checkpoint.")
+        self.method = method
 
     def get_updated_params(
         self, lambda_t: np.ndarray, phi_sim: np.ndarray
     ) -> np.ndarray:
-        """Computes and updates the force field from the given file."""
-        phi_sim *= self.mask
-        grad = self.get_error_gradient(phi_sim)
+        """Update from a contact matrix averaged at the current lambda_t.
+
+        The fixed experimental mask excludes zero or filtered contacts.
+        Each retained off-diagonal pair contributes on every SGD step.
+        """
+        masked_phi_sim = phi_sim * self.mask
+        grad = self.get_error_gradient(masked_phi_sim)
         updated_lambda = self.update_step(grad, lambda_t)
         return updated_lambda
 

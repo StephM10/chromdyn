@@ -266,7 +266,7 @@ class run_tests:
             type_labels = ["A", "B"]
             interaction_matrix = [[-0.5, 0.0], [0.0, 0.0]]
             sim.force_field_manager.add_type_to_type_interaction(
-                interaction_matrix, type_labels, rc=1.75
+                interaction_matrix, type_labels, mu=2.0, rc=1.75
             )
 
             # set up the simulation

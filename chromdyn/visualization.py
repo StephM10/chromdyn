@@ -3,14 +3,18 @@ Visualization module for ChromDyn.
 This module is an optional dependency. It requires 'matplotlib' to be installed.
 """
 
+import logging
 import warnings
 import numpy as np
 import itertools
+import os
+
+logger = logging.getLogger(__name__)
 
 try:
     import matplotlib.pyplot as plt
 
-    # import matplotlib.colors as mcolors
+    from matplotlib.colors import to_rgba
     # from matplotlib import cm
     from matplotlib.animation import FuncAnimation, PillowWriter, FFMpegWriter
     from mpl_toolkits.mplot3d import Axes3D
@@ -133,7 +137,10 @@ def recenter_coordinates_v3(polymer_coords_list, box_vectors):
     # 2. Calculate Box Geometric Center
     # Center = Origin + 0.5 * (vec_a + vec_b + vec_c)
     # Assuming origin is (0,0,0)
-    box_center = 0.5 * np.sum(box_vectors, axis=0)
+    if box_vectors is not None:
+        box_center = 0.5 * np.sum(box_vectors, axis=0)
+    else:
+        box_center = np.array([0.0, 0.0, 0.0])
 
     # 3. Shift
     shift_vector = box_center - current_com
@@ -205,7 +212,7 @@ def visualize(
     select_frame=0,
     axis_limits=None,
     colors=None,
-    outputName=None,
+    output_name=None,
     isring=False,
     r=None,
     recenter=False,
@@ -221,7 +228,7 @@ def visualize(
         select_frame (int): Frame index to visualize (default: 0).
         axis_limits (tuple): Manual axis limits as (x_min, x_max, y_min, y_max, z_min, z_max).
         colors (list): Custom colors for chains.
-        outputName (str): If provided, save the plot to this filename instead of displaying.
+        output_name (str): If provided, save the plot to this filename instead of displaying.
         isring (bool): If True, connect the last bead to the first bead (default: False).
         r (float): Physical radius of beads in nm for size calculation.
         recenter (bool): If True, recenter coordinates (default: True).
@@ -234,67 +241,46 @@ def visualize(
 
     if PBC:
         recenter = True
-        print("PBC is enabled, automatically recentering.")
+        logger.info("PBC is enabled, automatically recentering.")
 
     # --- 1. Data & Topology Check ---
     if not hasattr(traj, "topology") or traj.topology is None:
-        print("Error: Topology not found in trajectory.")
+        logger.error("Topology not found in trajectory.")
         return
 
-    chain_info_list = traj.chain_info
-    n_chains = len(chain_info_list)
-    bead_counts = [count for _, count in chain_info_list]
+    chain_selections = [np.array([atom.index for atom in chain.atoms()], dtype=int)
+                        for chain in traj.topology.chains()]
+    chain_selections = [indices for indices in chain_selections if len(indices)]
+    n_chains = len(chain_selections)
 
-    # Calculate indices
-    cumulative_indices = np.cumsum([0] + bead_counts)
-    chain_selections = [
-        np.arange(start, end)
-        for start, end in zip(cumulative_indices[:-1], cumulative_indices[1:])
-    ]
-
-    # --- 2. Load Coordinates (With Fix) ---
-    polymer_coords_orig = []
     try:
-        for sel in chain_selections:
-            # [CRITICAL FIX]: Convert numpy array 'sel' to list using .tolist()
-            # This prevents "truth value of an array" errors inside traj.xyz
-            sel_list = sel.tolist()
-
-            # xyz returns (n_frames, n_beads, 3), take [0] for single frame
-            data = traj.xyz(
-                frames=[select_frame, select_frame + 1, 1], bead_selection=sel_list
-            )
-
-            if data.shape[0] > 0:
-                polymer_coords_orig.append(np.nan_to_num(data[0]))
-            else:
-                polymer_coords_orig.append(np.array([]))
-
+        frames = traj.xyz(frames=[select_frame, select_frame + 1, 1])
+        polymer_coords_orig = ([np.nan_to_num(frames[0, idx]) for idx in chain_selections]
+                               if len(frames) else [])
     except Exception as e:
-        print(f"Error loading coordinates at frame {select_frame}: {e}")
+        logger.error(f"Error loading coordinates at frame {select_frame}: {e}")
         return
 
     # Check if we got data
     if not polymer_coords_orig or all(c.size == 0 for c in polymer_coords_orig):
-        print(f"Error: No valid coordinate data found for frame {select_frame}.")
+        logger.error(f"No valid coordinate data found for frame {select_frame}.")
         return
 
+    box_vectors = None
+    # --- 3. Load Box Vectors ---
+    if hasattr(traj, "box_vectors") and (traj.box_vectors is not None):
+        try:
+            box_vectors = traj.box_vectors[select_frame]
+        except Exception:
+            pass  # Fallback below
     if PBC:
-        # --- 3. Load Box Vectors ---
-        box_vectors = None
-        if hasattr(traj, "box_vectors") and (traj.box_vectors is not None):
-            try:
-                box_vectors = traj.box_vectors[select_frame]
-            except Exception:
-                pass  # Fallback below
-
         if box_vectors is None:
-            print("Warning: No box vectors found. Assuming 100nm cube.")
+            logger.warning("No box vectors found. Assuming 100nm cube.")
             box_vectors = np.eye(3) * 100.0
 
     # --- 4. Recenter ---
     if recenter:
-        print("Recentering coordinates...")
+        logger.info("Recentering coordinates...")
         polymer_coords = recenter_coordinates_v3(polymer_coords_orig, box_vectors)
     else:
         polymer_coords = polymer_coords_orig
@@ -311,14 +297,14 @@ def visualize(
         # if types are provided, use them
         if types is not None:
             types_seq = types
-            print(f"Using provided types: {types_seq}")
+            logger.info(f"Using provided types: {types_seq}")
         if types_seq is None:
-            print(
-                "Warning: 'type' mode requested but no types found. Switching to 'chain'."
+            logger.warning(
+                "'type' mode requested but no types found. Switching to 'chain'."
             )
             color_mode = "chain"
         else:
-            print(f"Using types from trajectory: {types_seq}")
+            logger.info(f"Using types from trajectory: {types_seq}")
             unique_types = sorted(list(set(types_seq)))
             cmap = plt.get_cmap("tab10")
             type_map = {t: cmap(i % 10) for i, t in enumerate(unique_types)}
@@ -400,14 +386,14 @@ def visualize(
         )
         scatter_collections.append(sc)
 
-    if PBC:
-        # --- 7. Draw PBC Box ---
-        box_corners = _draw_generic_box(ax, box_vectors)
-
         # Labels & Legend
         ax.set_xlabel(r"X ($\sigma$)")
         ax.set_ylabel(r"Y ($\sigma$)")
         ax.set_zlabel(r"Z ($\sigma$)")
+
+    if PBC:
+        # --- 7. Draw PBC Box ---
+        box_corners = _draw_generic_box(ax, box_vectors)
 
         if color_mode == "type":
             ax.legend(handles=type_legend_handles.values(), loc="best")
@@ -418,6 +404,8 @@ def visualize(
         if recenter:
             title_str += " (Recentered)"
         ax.set_title(title_str)
+    else:
+        ax.set_title(f"Frame {select_frame} (c:{color_mode})")
 
     # --- 8. View & Limits ---
     if r is not None:
@@ -464,14 +452,22 @@ def visualize(
         bbox = ax.get_window_extent()
         if bbox and data_range > 0:
             points_per_unit = (bbox.width * 72 / fig.get_dpi()) / data_range
-            s_phys = np.clip(np.pi * ((r * points_per_unit) ** 2), 0.01, 50000)
+            r_arr = np.asarray(r) if hasattr(r, '__iter__') else np.array(r)
+            s_phys = np.clip(np.pi * ((r_arr * points_per_unit) ** 2), 0.01, 50000)
+            
+            global_idx = 0
             for sc in scatter_collections:
-                sc.set_sizes(np.full(len(sc.get_offsets()), s_phys))
+                n_beads = len(sc.get_offsets())
+                if s_phys.ndim > 0 and s_phys.size > 1:
+                    sc.set_sizes(s_phys[global_idx : global_idx + n_beads])
+                    global_idx += n_beads
+                else:
+                    sc.set_sizes(np.full(n_beads, float(s_phys)))
 
     # --- 10. Output & Display ---
-    if outputName:
-        plt.savefig(outputName, dpi=300)
-        print(f"Plot saved to {outputName}")
+    if output_name:
+        plt.savefig(output_name, dpi=300)
+        logger.info(f"Plot saved to {output_name}")
         plt.close(fig)
     else:
         plt.show()
@@ -484,187 +480,214 @@ def visualize_animation(
     fps=20,
     axis_limits=None,
     colors=None,
-    outputName=None,
+    output_name=None,
     isring=False,
     r=None,
-    recenter=True,
+    recenter=True,  # set it to False if you want to see the diffusion of the overall polymer
     color_mode="chain",
     types=None,
     PBC=False,
+    wrap=False,
 ):
     """
-    Universal animation visualization function for polymer chains with optional PBC box.
+    Highly optimized visualization function for polymer dynamics.
 
-    Args:
-        traj: Trajectory object containing coordinate and topology data.
-        start_frame (int): Starting frame index (default: 0).
-        end_frame (int): Ending frame index (default: None, uses all frames).
-        fps (int): Frames per second for animation (default: 20).
-        axis_limits (tuple): Manual axis limits as (x_min, x_max, y_min, y_max, z_min, z_max).
-        colors (list): Custom colors for chains.
-        outputName (str): If provided, save animation to this filename.
-        isring (bool): If True, connect the last bead to the first bead (default: False).
-        r (float): Physical radius of beads in nm for size calculation.
-        recenter (bool): If True, recenter coordinates (default: True).
-        color_mode (str): 'chain' (default) or 'type' for coloring scheme.
-        types (list): Custom type sequence to override trajectory types.
-        PBC (bool): If True, draw periodic boundary box and use box-based recentering (default: False).
+    MOTIVATION:
+    1. Vectorization: Python loops over chains are too slow for rendering. We use NumPy
+       broadcasting to handle all atoms and frames simultaneously.
+    2. Line3DCollection: Instead of managing thousands of individual Line2D objects,
+       we use a single collection object for GPU-accelerated rendering of bonds.
+    3. Recentering: Subtracting the Center of Mass (COM) per frame eliminates the need
+       to track PBC box shifts, keeping the molecule in focus.
 
-    Returns:
-        Animation object if no outputName is provided.
+    PARAMETERS:
+    -----------
+    traj : Trajectory object
+        The trajectory object containing coordinates and topology information.
+        Must have attributes: topology, chain_info, n_frames, and methods xyz()/xyz_wrapped().
+
+    start_frame : int, default=0
+        Starting frame index for the animation.
+
+    end_frame : int or None, default=None
+        Ending frame index (exclusive). If None, uses all frames (traj.n_frames).
+
+    fps : int, default=20
+        Frames per second for the output animation.
+
+    axis_limits : tuple or None, default=None
+        (x_min, x_max, y_min, y_max, z_min, z_max). If None, auto-calculated from data.
+
+    colors : sequence or None, default=None
+        One Matplotlib color per chain (names, hex codes or RGB(A) rows).
+
+    output_name : str or None, default=None
+        Output file path for saving the animation. Behavior:
+        - None: Does not save to file. Returns the FuncAnimation object for
+          interactive display (e.g., in Jupyter notebooks using anim.to_jshtml()).
+        - '.gif': Saves as GIF using Pillow writer (no external dependencies,
+          most stable on HPC clusters).
+        - '.mp4', '.avi', '.mov': Saves as video using FFmpeg writer (requires
+          properly installed ffmpeg with codec support).
+        Missing or unsupported extensions raise ValueError. Save errors propagate.
+
+    isring : bool, default=False
+        If True, adds a bond between the last and first bead of each chain (circular topology).
+
+    r : float, array-like or None, default=None
+        Radius in nm, either a scalar or one value per bead.
+
+    recenter : bool, default=True
+        If True, subtracts the Center of Mass (COM) from each frame to keep the
+        molecule centered. Set to False to observe overall diffusion.
+
+    color_mode : str, default='chain'
+        Coloring scheme for beads:
+        - 'chain': Each polymer chain has a distinct color.
+        - 'type': Beads colored by their type (requires 'types' parameter or
+          traj.chrom_seq/traj.types attribute).
+
+    types : array-like or None, default=None
+        Array of bead types. If None, attempts to use traj.chrom_seq or traj.types.
+        Only used when color_mode='type'.
+
+    PBC : bool, default=False
+        Wrapping requires both PBC=True and wrap=True. The box is not drawn.
+
+    wrap : bool, default=False
+        If True and PBC=True, uses traj.xyz_wrapped() instead of traj.xyz().
+
+    RETURNS:
+    --------
+    anim : matplotlib.animation.FuncAnimation or None
+        - If output_name is None: Returns the animation object for interactive display.
+        - If output_name is provided: Returns None (animation saved to file).
+
+    NOTES:
+    ------
+    - GIF format (Pillow) is recommended for HPC clusters as it avoids ffmpeg
+      dependency issues (missing codecs, CPU instruction incompatibility, etc.).
+    - MP4 format produces smaller files but requires a properly configured ffmpeg
+      installation with H.264 codec support.
+    - For long animations with many frames, GIF files can become large. Consider
+      reducing fps or frame count if file size is a concern.
     """
+
     _check_matplotlib()
 
-    if PBC:
-        recenter = True
-        print("PBC is True, recentering coordinates automatically.")
+    if output_name is not None:
+        output_name = os.path.abspath(output_name)
+        ext = os.path.splitext(output_name)[1].lower()
+        if ext not in {".gif", ".mp4", ".avi", ".mov"}:
+            raise ValueError(f"Unsupported animation extension {ext!r}. Use .gif, .mp4, .avi or .mov.")
+        writer_backend = "pillow" if ext == ".gif" else "ffmpeg"
 
-    # --- 1. Data Loading ---
-    if not hasattr(traj, "topology") or traj.topology is None:
-        print("Error: Topology not found.")
-        return
-
-    chain_info = traj.chain_info
-    n_chains = len(chain_info)
-    bead_counts = [c[1] for c in chain_info]
-    cumulative_indices = np.cumsum([0] + bead_counts)
-    chain_selections = [
-        np.arange(s, e) for s, e in zip(cumulative_indices[:-1], cumulative_indices[1:])
-    ]
+    if getattr(traj, "topology", None) is None:
+        raise ValueError("Animation requires trajectory topology")
+    chain_selections = [[a.index for a in chain.atoms()] for chain in traj.topology.chains()]
+    chain_selections = [selection for selection in chain_selections if selection]
+    if not chain_selections:
+        raise ValueError("Animation requires at least one bead")
+    n_chains = len(chain_selections)
+    bead_counts = [len(sel) for sel in chain_selections]
+    all_bead_indices = np.concatenate(chain_selections)
+    total_beads = len(all_bead_indices)
 
     total_frames = traj.n_frames
     if end_frame is None or end_frame > total_frames:
         end_frame = total_frames
     if start_frame < 0:
         start_frame = 0
-
-    print(f"Loading frames {start_frame} to {end_frame}...")
-
-    # --- 2. Load Coordinates (Defensive Fix) ---
-    try:
-        polymer_coords_all_chains_orig = []
-        for sel in chain_selections:
-            # [FIX]: Convert to list to prevent 'truth value of array' error
-            sel_list = sel.tolist()
-            data = traj.xyz(frames=[start_frame, end_frame, 1], bead_selection=sel_list)
-            polymer_coords_all_chains_orig.append(np.nan_to_num(data))
-    except Exception as e:
-        print(f"Error calling traj.xyz: {e}")
-        return
-
-    if not polymer_coords_all_chains_orig:
-        return
     num_anim_frames = end_frame - start_frame
 
-    # --- 3. Load Box Vectors (if PBC)---
-    if PBC:
-        if hasattr(traj, "box_vectors") and (traj.box_vectors is not None):
-            box_vectors_range = traj.box_vectors[start_frame:end_frame]
-        else:
-            box_vectors_range = np.tile(np.eye(3) * 100.0, (num_anim_frames, 1, 1))
+    logger.info(f"Loading frames {start_frame} to {end_frame}...")
 
-    # --- 4. Color Setup ---
-    chain_colors_list = []
-    bead_colors_list = []
-    type_legend_handles = {}
+    if num_anim_frames <= 0:
+        raise ValueError("Animation requires at least one frame")
+    read = traj.xyz_wrapped if PBC and wrap else traj.xyz
+    data_all = np.nan_to_num(read(
+        frames=[start_frame, end_frame, 1],
+        bead_selection=all_bead_indices.tolist(),
+    ))
+    if data_all.ndim == 2:
+        data_all = data_all[np.newaxis, :, :]
+    if data_all.shape != (num_anim_frames, total_beads, 3):
+        raise ValueError("Coordinate shape does not match selected frames and topology")
 
+    # --- 2. Recentering ---
+    if recenter:
+        coms = np.mean(data_all, axis=1, keepdims=True)
+        data_all = data_all - coms
+
+    # --- 3. Topology & Colors ---
+    bond_indices = []
+    atom_colors = np.zeros((total_beads, 4))
+    cmap = plt.get_cmap("tab10")
+
+    # Color Mode Handling
     if color_mode == "type":
         types_seq = getattr(traj, "chrom_seq", getattr(traj, "types", None))
-        # if types are provided, use them
         if types is not None:
             types_seq = types
+
         if types_seq is None:
             color_mode = "chain"
         else:
             unique_types = sorted(list(set(types_seq)))
-            cmap = plt.get_cmap("tab10")
             type_map = {t: cmap(i % 10) for i, t in enumerate(unique_types)}
-            all_bead_colors = np.array([type_map[t] for t in types_seq])
-            for sel in chain_selections:
-                bead_colors_list.append(all_bead_colors[sel])
-            for t, c in type_map.items():
-                type_legend_handles[t] = plt.Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    color="w",
-                    markerfacecolor=c,
-                    markersize=10,
-                    label=f"Type {t}",
-                )
+            try:
+                current_types = np.array(types_seq)[all_bead_indices]
+                atom_colors = np.array([type_map[t] for t in current_types])
+            except IndexError:
+                atom_colors[:] = [0.5, 0.5, 0.5, 1.0]
 
-    if color_mode == "chain":
-        if colors is None:
-            cmap = plt.get_cmap("tab10")
-            chain_colors_list = [cmap(i % 10) for i in range(n_chains)]
-        else:
-            chain_colors_list = colors
+    # Chain Processing
+    current_idx = 0
+    for i in range(n_chains):
+        n_beads = bead_counts[i]
+        start = current_idx
+        end = current_idx + n_beads
 
-    # --- 5. Process Frames ---
-    all_frames_processed = []
-    for i in range(num_anim_frames):
-        frame_coords = [chain_data[i] for chain_data in polymer_coords_all_chains_orig]
+        if color_mode == "chain":
+            c_val = to_rgba(colors[i]) if colors is not None and i < len(colors) else cmap(i % 10)
+            atom_colors[start:end] = c_val
 
-        if PBC and recenter:
-            box = box_vectors_range[i]
-            processed = recenter_coordinates_v3(frame_coords, box)
-            all_frames_processed.append(processed)
-        elif recenter:
-            # Simple recentering - move COM to origin
-            all_coords_flat = np.vstack(
-                [
-                    chain
-                    for chain in frame_coords
-                    if chain.ndim == 2 and chain.shape[1] == 3 and chain.size > 0
-                ]
-            )
-            if all_coords_flat.size > 0:
-                current_com = np.mean(all_coords_flat, axis=0)
-                processed = [
-                    chain - current_com if chain.size > 0 else chain
-                    for chain in frame_coords
-                ]
-                all_frames_processed.append(processed)
-            else:
-                all_frames_processed.append(frame_coords)
-        else:
-            all_frames_processed.append(frame_coords)
+        chain_indices = np.arange(start, end)
+        if n_beads > 1:
+            b_start = chain_indices[:-1]
+            b_end = chain_indices[1:]
+            bond_indices.append(np.stack((b_start, b_end), axis=1))
 
-    # --- 6. Limits ---
+            if isring:
+                bond_indices.append(np.array([[chain_indices[-1], chain_indices[0]]]))
+
+        current_idx += n_beads
+
+    if bond_indices:
+        all_bonds = np.vstack(bond_indices)
+    else:
+        all_bonds = np.empty((0, 2), dtype=int)
+
+    # --- 4. Plot Setup ---
+    # Calculate limits
     if axis_limits:
         x_min, x_max, y_min, y_max, z_min, z_max = axis_limits
-    elif PBC:
-        # Fast auto-limit using Frame 0 Box
-        v = box_vectors_range[0]
-        center = 0.5 * np.sum(v, axis=0)
-        max_span = max(np.linalg.norm(v[0]), np.linalg.norm(v[1]), np.linalg.norm(v[2]))
-        buffer = max_span * 0.6
-        x_min, x_max = center[0] - buffer, center[0] + buffer
-        y_min, y_max = center[1] - buffer, center[1] + buffer
-        z_min, z_max = center[2] - buffer, center[2] + buffer
     else:
-        # Auto-limit using all frames
-        all_points = []
-        for frame_coords in all_frames_processed:
-            for chain in frame_coords:
-                if chain.size > 0:
-                    all_points.append(chain)
-
-        if all_points:
-            all_points = np.vstack(all_points)
-            min_ext = np.min(all_points, axis=0)
-            max_ext = np.max(all_points, axis=0)
-            center = (min_ext + max_ext) / 2.0
-            span = max_ext - min_ext
-            max_span = np.max(span) if np.max(span) > 0 else 10.0
-            buffer = max_span * 0.6
-            x_min, x_max = center[0] - buffer, center[0] + buffer
-            y_min, y_max = center[1] - buffer, center[1] + buffer
-            z_min, z_max = center[2] - buffer, center[2] + buffer
+        flat_subset = data_all[:: max(1, num_anim_frames // 10)].reshape(-1, 3)
+        if flat_subset.size > 0:
+            max_range = np.max(np.abs(flat_subset))
+            limit = max_range * 1.2
+            x_min, x_max, y_min, y_max, z_min, z_max = (
+                -limit,
+                limit,
+                -limit,
+                limit,
+                -limit,
+                limit,
+            )
         else:
-            x_min, x_max, y_min, y_max, z_min, z_max = -50, 50, -50, 50, -50, 50
+            x_min, x_max, y_min, y_max, z_min, z_max = -10, 10, -10, 10, -10, 10
 
-    # --- 7. Setup Plot ---
     fig = plt.figure(figsize=(10, 8))
     ax = fig.add_subplot(111, projection="3d")
     ax.set_xlim(x_min, x_max)
@@ -673,103 +696,116 @@ def visualize_animation(
     ax.set_xlabel("X")
     ax.set_ylabel("Y")
     ax.set_zlabel("Z")
+    ax.set_box_aspect([1, 1, 1])
+
     if r is not None:
         ax.set_proj_type("ortho")
         ax.view_init(elev=30, azim=-45)
-    else:
-        ax.set_proj_type("persp")
-    ax.set_box_aspect([1, 1, 1])
 
-    scatters = []
-    lines = []
-    initial_s = 1 if r is not None else 20
+    # --- 5. RESTORED SIZE CALCULATION (Original Logic) ---
+    # Default size
+    s_val = 20
 
-    for i in range(n_chains):
-        if color_mode == "chain":
-            c_val = chain_colors_list[i]
-            line_c = c_val
-            line_a = 0.5
-            # [FIX] Use 'color' for single RGBA
-            sc = ax.scatter([], [], [], color=c_val, alpha=0.7, s=initial_s)
-        else:
-            # Type mode: colors set in update
-            line_c = "gray"
-            line_a = 0.3
-            # [FIX] Initialize with empty, color set later
-            sc = ax.scatter([], [], [], alpha=0.7, s=initial_s)
-
-        (ln,) = ax.plot([], [], [], color=line_c, alpha=line_a, linewidth=2.0)
-        scatters.append(sc)
-        lines.append(ln)
-
-    if PBC:
-        _draw_generic_box(ax, box_vectors_range[0])
-
-    if color_mode == "type":
-        ax.legend(handles=type_legend_handles.values(), loc="best")
-
-    # Size calculation
     if r is not None:
+        # Motivation: To calculate physical size, we must know the figure's pixel dimensions.
+        # This requires a canvas draw, which adds a small overhead but ensures accuracy.
         fig.canvas.draw()
+
+        # Calculate data range (max dimension)
         data_range = max(x_max - x_min, y_max - y_min, z_max - z_min)
+
+        # Get window extent in display pixels
         bbox = ax.get_window_extent()
+
         if bbox and data_range > 0:
+            # Calculate Points Per Unit (ppt)
+            # bbox.width is in pixels. fig.dpi is pixels per inch. 72 points per inch.
             ppt = (bbox.width * 72 / fig.get_dpi()) / data_range
-            s_phys = np.clip(np.pi * ((r * ppt) ** 2), 0.01, 50000)
-            for sc in scatters:
-                sc._sizes = np.array([s_phys])
 
-    # --- 8. Update ---
-    def update(frame_idx):
-        coords = all_frames_processed[frame_idx]
-        artists = []
-        for i, (sc, ln) in enumerate(zip(scatters, lines)):
-            chain = coords[i]
-            if chain.size > 0:
-                sc._offsets3d = (chain[:, 0], chain[:, 1], chain[:, 2])
-
-                # [FIX] Update colors for Type mode
-                if color_mode == "type":
-                    sc.set_facecolors(bead_colors_list[i])
-                    sc.set_edgecolors(bead_colors_list[i])
-
-                xs, ys, zs = chain[:, 0], chain[:, 1], chain[:, 2]
-                if isring:
-                    xs = np.append(xs, xs[0])
-                    ys = np.append(ys, ys[0])
-                    zs = np.append(zs, zs[0])
-                ln.set_data(xs, ys)
-                ln.set_3d_properties(zs)
+            # Area formula: pi * radius^2
+            # We clip it to avoid extremely small or large markers causing render issues
+            r_arr = np.asarray(r) if hasattr(r, '__iter__') else np.array(r)
+            s_phys = np.clip(np.pi * ((r_arr * ppt) ** 2), 0.01, 50000)
+            s_val = s_phys
+            
+            if s_phys.ndim > 0 and s_phys.size > 1:
+                logger.info(
+                    f"Calculated {s_phys.size} physical marker sizes (min: {np.min(s_phys):.2f}, max: {np.max(s_phys):.2f})"
+                )
             else:
-                sc._offsets3d = ([], [], [])
-                ln.set_data([], [])
-                ln.set_3d_properties([])
-            artists.extend([sc, ln])
-        ax.set_title(f"Frame {start_frame + frame_idx} ({color_mode})")
-        return artists
+                logger.info(
+                    f"Calculated physical marker size: {float(s_phys):.2f} points^2 (for r={r} nm)"
+                )
 
-    print("Generating animation...")
+    # --- 6. Graphics Initialization ---
+    scat = ax.scatter(*data_all[0].T, s=s_val, depthshade=True)
+    scat.set_color(atom_colors)
+
+    line_collection = Line3DCollection([], linewidths=1.5, alpha=0.6)
+    if len(all_bonds) > 0:
+        bond_colors = atom_colors[all_bonds[:, 0]]
+        line_collection.set_color(bond_colors)
+    ax.add_collection(line_collection)
+
+    if color_mode == "type" and "type_map" in locals():
+        legend_handles = [
+            plt.Line2D(
+                [0],
+                [0],
+                marker="o",
+                color="w",
+                markerfacecolor=c,
+                markersize=10,
+                label=f"Type {t}",
+            )
+            for t, c in type_map.items()
+        ]
+        ax.legend(handles=legend_handles, loc="upper right")
+
+    # --- 7. Animation Loop ---
+    def update(frame_idx):
+        coords = data_all[frame_idx]
+        scat._offsets3d = (coords[:, 0], coords[:, 1], coords[:, 2])
+
+        if len(all_bonds) > 0:
+            p1 = coords[all_bonds[:, 0]]
+            p2 = coords[all_bonds[:, 1]]
+            segments = np.stack((p1, p2), axis=1)
+            line_collection.set_segments(segments)
+
+        ax.set_title(f"Frame {start_frame + frame_idx}")
+        return scat, line_collection
+
+    logger.info("Generating animation...")
     anim = FuncAnimation(
         fig, update, frames=num_anim_frames, interval=1000 / fps, blit=False
     )
 
-    if outputName:
-        writer = (
-            FFMpegWriter(fps=fps)
-            if outputName.endswith(".mp4")
-            else PillowWriter(fps=fps)
-        )
-        anim.save(outputName, writer=writer, dpi=300)
-        print(f"Saved to {outputName}")
+    if output_name is None:
+        # Do not save the animation
+        logger.info("No output_name provided, returning animation object for display.")
         plt.close(fig)
-    else:
-        try:
-            from IPython.display import display
-
-            display(fig)
-        except Exception:
-            plt.show()
         return anim
+
+    logger.info(f"Saving animation to {output_name} using writer='{writer_backend}'...")
+
+    try:
+        if writer_backend == "ffmpeg":
+            anim.save(
+                output_name,
+                writer="ffmpeg",
+                fps=fps,
+                dpi=150,
+                extra_args=["-vcodec", "h264", "-pix_fmt", "yuv420p"],
+            )
+        else:  # pillow
+            anim.save(output_name, writer="pillow", fps=fps, dpi=150)
+        logger.info(f"Successfully saved animation to {output_name}")
+    except Exception:
+        logger.exception("Failed to save animation to %s", output_name)
+        raise
+    finally:
+        plt.close(fig)
 
 
 # This function actually relies on the topology format inside cndb files
@@ -782,21 +818,139 @@ def visualize_pbc_images(
     image_style="scatter",
     axis_limits=None,
     colors=None,
-    outputName=None,
+    output_name=None,
     isring=False,
     r=None,
     recenter=True,
     color_mode="chain",
     types=None,
+    wrap=False,
 ):
     """
-    Visualize central polymer AND periodic images with correct physical sizing.
+    Visualize polymer chains with Periodic Boundary Condition (PBC) periodic images.
+
+    This function renders the central polymer chain along with its periodic images
+    across neighboring simulation boxes, providing a complete view of the system
+    under PBC. Useful for verifying chain continuity across box boundaries and
+    visualizing entanglement between periodic images.
+
+    MOTIVATION:
+    1. PBC Continuity: Shows how polymer chains connect across periodic boundaries,
+       essential for verifying simulation correctness.
+    2. Entanglement Visualization: Reveals inter-chain entanglements that span
+       multiple periodic images.
+    3. Physical Accuracy: Supports physical bead sizing based on radius (r) for
+       publication-quality figures with correct scale representation.
+    4. Visual Hierarchy: Central chain is emphasized while periodic images are
+       rendered with reduced alpha/size to maintain visual clarity.
+
+    PARAMETERS:
+    -----------
+    traj : Trajectory object
+        The trajectory object containing coordinates, topology, and box vectors.
+        Must have attributes: topology, chain_info, box_vectors, and methods
+        xyz()/xyz_wrapped().
+
+    select_frame : int, default=0
+        Frame index to visualize. Use different values to inspect different
+        snapshots of the simulation.
+
+    n_layers : int, default=1
+        Number of periodic image layers in each direction.
+        - n_layers=0: Central box only
+        - n_layers=1: 3*3*3 = 27 boxes (central + 26 images)
+        - n_layers=2: 5*5*5 = 125 boxes
+        Higher values show more context but increase rendering time.
+
+    image_alpha : float, default=0.15
+        Transparency (alpha) value for periodic image chains (0.0 to 1.0).
+        Lower values make images more faint, emphasizing the central chain.
+
+    image_style : str, default='scatter'
+        Rendering style for periodic images:
+        - 'scatter': Show beads as points (emphasizes particle positions)
+        - 'line': Show bonds as lines (emphasizes chain connectivity)
+        - 'both': Show both beads and bonds equally
+
+    axis_limits : tuple or None, default=None
+        (x_min, x_max, y_min, y_max, z_min, z_max). If None, auto-calculated
+        from all plotted points (central + images) with 55% buffer.
+
+    colors : list or None, default=None
+        List of colors for each chain (used when color_mode='chain'). If None,
+        uses matplotlib 'tab10' colormap cyclically.
+
+    output_name : str or None, default=None
+        Output file path for saving the figure. Behavior:
+        - None: Displays figure interactively using plt.show() (suitable for
+          Jupyter notebooks or interactive sessions).
+        - str (e.g., 'pbc_vis.png'): Saves figure to file at 300 DPI and closes.
+        Supported formats: .png, .pdf, .svg, .jpg, etc. (matplotlib backend dependent)
+
+    isring : bool, default=False
+        If True, adds a bond between the last and first bead of each chain
+        (circular/closed-loop topology).
+
+    r : float or None, default=None
+        Physical bead radius in nm (or simulation length units). If provided:
+        - Marker sizes are calculated based on figure DPI and data range
+        - Central chain beads use full physical size
+        - Periodic image beads use 40% of physical size (for visual hierarchy)
+        - Projection type set to 'ortho' for accurate size representation
+        If None, uses default marker sizes (central=20, images=10).
+
+    recenter : bool, default=True
+        If True, re-centers the system so the central chain's Center of Mass
+        (COM) is at the origin. This keeps the molecule in focus regardless of
+        diffusion. Set to False to see absolute positions in the simulation box.
+
+    color_mode : str, default='chain'
+        Coloring scheme for beads:
+        - 'chain': Each polymer chain has a distinct color (good for tracking
+          individual chains across PBC).
+        - 'type': Beads colored by their type/monomer species (requires 'types'
+          parameter or traj.chrom_seq/traj.types attribute).
+
+    types : array-like or None, default=None
+        Array of bead types (length = total beads). If None, attempts to use
+        traj.chrom_seq or traj.types. Only used when color_mode='type'.
+
+    wrap : bool, default=False
+        If True, uses traj.xyz_wrapped() to apply PBC wrapping to coordinates
+        before visualization. If False, uses raw coordinates (may show chains
+        extending outside the box).
+
+    RETURNS:
+    --------
+    None
+        - If output_name is provided: Figure is saved to file.
+        - If output_name is None: Figure is displayed interactively.
+
+    NOTES:
+    ------
+    - Requires traj.box_vectors to be available. Function will exit with error
+      if box vectors are missing.
+    - For n_layers > 1, rendering time increases cubically (3³=27, 5³=125 boxes).
+      Use n_layers=1 for most cases; higher values only when needed.
+    - Physical sizing (r parameter) requires orthographic projection for accurate
+      representation. Perspective projection is used when r=None.
+    - Periodic image beads are rendered at 40% size of central beads to create
+      visual depth hierarchy.
+    - For publication figures, recommend: output_name='figure.pdf', dpi=300,
+      r=<physical_radius>, image_alpha=0.1-0.2.
+    - If chains appear discontinuous across boundaries, try wrap=True or check
+      simulation PBC settings.
+
+    SEE ALSO:
+    ---------
+    visualize_animation : For creating time-series animations of polymer dynamics.
     """
+
     _check_matplotlib()
 
     # --- 1. Data Loading ---
     if not hasattr(traj, "topology") or traj.topology is None:
-        print("Error: Topology not found.")
+        logger.error("Topology not found.")
         return
 
     # Check Box
@@ -807,7 +961,7 @@ def visualize_pbc_images(
         except Exception:
             pass
     if box_vectors is None:
-        print("Error: No box vectors.")
+        logger.error("No box vectors.")
         return
 
     # Load Coords
@@ -822,15 +976,21 @@ def visualize_pbc_images(
     polymer_coords_orig = []
     try:
         for sel in chain_selections:
-            data = traj.xyz(
-                frames=[select_frame, select_frame + 1, 1], bead_selection=sel
-            )
+            if not wrap:
+                data = traj.xyz(
+                    frames=[select_frame, select_frame + 1, 1], bead_selection=sel
+                )
+            else:
+                data = traj.xyz_wrapped(
+                    frames=[select_frame, select_frame + 1, 1],
+                    bead_selection=sel,
+                )
             if data.shape[0] > 0:
                 polymer_coords_orig.append(np.nan_to_num(data[0]))
             else:
                 polymer_coords_orig.append(np.array([]))
     except Exception as e:
-        print(f"Error loading coords: {e}")
+        logger.error(f"Error loading coords: {e}")
         return
 
     # --- 2. Recenter ---
@@ -943,7 +1103,7 @@ def visualize_pbc_images(
                 image_scatters.append(sc)
 
     # --- 5. Plotting Loop ---
-    print(f"Plotting {len(shifts)} lattice copies...")
+    logger.info(f"Plotting {len(shifts)} lattice copies...")
     all_plotted_points = []
 
     for i_grid, j_grid, k_grid in shifts:
@@ -1013,22 +1173,32 @@ def visualize_pbc_images(
         fig.canvas.draw()  # Force render to get transforms
         data_range = max(x_max - x_min, y_max - y_min, z_max - z_min)
         bbox = ax.get_window_extent()
-
         if bbox and data_range > 0:
             points_per_unit = (bbox.width * 72 / fig.get_dpi()) / data_range
-            # Calculate physical area (s is area in points^2)
-            s_phys = np.pi * ((r * points_per_unit) ** 2)
-            s_phys = np.clip(s_phys, 0.01, 50000)
+            r_arr = np.asarray(r) if hasattr(r, '__iter__') else np.array(r)
+            s_phys = np.clip(np.pi * ((r_arr * points_per_unit) ** 2), 0.01, 50000)
 
-            # Apply to Central (Full Size)
+            # Apply to Central
+            global_idx = 0
             for sc in central_scatters:
-                sc.set_sizes(np.full(len(sc.get_offsets()), s_phys))
+                n_beads = len(sc.get_offsets())
+                if s_phys.ndim > 0 and s_phys.size > 1:
+                    sc.set_sizes(s_phys[global_idx : global_idx + n_beads])
+                    global_idx = (global_idx + n_beads) % s_phys.size
+                else:
+                    sc.set_sizes(np.full(n_beads, float(s_phys)))
 
             # Apply to Images (Scaled Down for visual clarity)
             # Factor 0.4 means radius is ~63% of central, looks good for "background"
             s_image = s_phys * 0.4
+            global_idx = 0
             for sc in image_scatters:
-                sc.set_sizes(np.full(len(sc.get_offsets()), s_image))
+                n_beads = len(sc.get_offsets())
+                if s_image.ndim > 0 and s_image.size > 1:
+                    sc.set_sizes(s_image[global_idx : global_idx + n_beads])
+                    global_idx = (global_idx + n_beads) % s_image.size
+                else:
+                    sc.set_sizes(np.full(n_beads, float(s_image)))
     else:
         # Default size if r is not provided
         for sc in central_scatters:
@@ -1037,9 +1207,9 @@ def visualize_pbc_images(
             sc.set_sizes([10])
 
     # --- 8. Output ---
-    if outputName:
-        plt.savefig(outputName, dpi=300)
-        print(f"Plot saved to {outputName}")
+    if output_name:
+        plt.savefig(output_name, dpi=300)
+        logger.info(f"Plot saved to {output_name}")
         plt.close(fig)
     else:
         plt.show()

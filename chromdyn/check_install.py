@@ -88,6 +88,7 @@ def _run_minimal_simulation() -> None:
         timestep=0.01,
         save_pos=False,
         save_energy=False,
+        save_forcefield=False,
         stability_check=False,
     )
 
@@ -103,46 +104,24 @@ def _run_minimal_simulation() -> None:
 
 def main() -> None:
     """
-    Entry point for `python -m chromdyn.testInstallation`.
+    Entry point for `python -m chromdyn.check_install`.
     Runs concise checks on chromdyn, OpenMM, and a minimal simulation.
     """
 
     print("\n=== chromdyn installation test ===\n")
 
-    results: list[str] = []
-
-    # Check chromdyn import
-    try:
-        _check_chromdyn_import()
-        results.append("✔ chromdyn import: OK")
-    except Exception as exc:  # noqa: BLE001
-        results.append(f"✘ chromdyn import: FAILED ({type(exc).__name__}: {exc})")
-        print("\n".join(results))
-        raise SystemExit(1)
-
-    # Check OpenMM
-    try:
-        _check_openmm()
-        results.append("✔ OpenMM import & platforms: OK")
-    except Exception as exc:  # noqa: BLE001
-        results.append(
-            f"✘ OpenMM import/platforms: FAILED ({type(exc).__name__}: {exc})"
-        )
-        print("\n".join(results))
-        raise SystemExit(1)
-
-    # Minimal chromdyn simulation
-    try:
-        _run_minimal_simulation()
-        results.append("✔ Minimal chromdyn simulation: OK")
-    except Exception as exc:  # noqa: BLE001
-        results.append(
-            f"✘ Minimal chromdyn simulation: FAILED ({type(exc).__name__}: {exc})"
-        )
-        print("\n".join(results))
-        raise SystemExit(1)
-
-    print("\n".join(results))
+    checks = (
+        ("chromdyn import", _check_chromdyn_import),
+        ("OpenMM platforms", _check_openmm),
+        ("Minimal chromdyn simulation", _run_minimal_simulation),
+    )
+    for label, check in checks:
+        try:
+            check()
+        except Exception as exc:
+            print(f"{label} FAILED ({type(exc).__name__}: {exc})")
+            raise SystemExit(1) from exc
+        print(f"{label} OK")
     print("\nAll checks completed successfully.")
 
 

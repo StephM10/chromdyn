@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
+env:
+  MPLBACKEND: Agg
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
@@ -23,16 +29,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools wheel
 
-      - name: Install package, test, and style dependencies
+      - name: Install package and test dependencies
         run: |
-          python -m pip install .
-          python -m pip install pytest
+          python -m pip install '.[test]'
 
       - name: Run tests
         run: |
-          pytest -v
+          python -m pytest -v
 
       - name: Check that the package builds
         run: |
           python -m pip install build
           python -m build
+          python scripts/check_wheel_contents.py dist/*.whl

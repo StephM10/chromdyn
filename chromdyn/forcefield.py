@@ -20,7 +20,18 @@ from openmm.app import Topology
 import numpy as np
 import pandas as pd
 from .utilities import LogManager
+from .topology import _atom_type_label
 from typing import Optional, Tuple, List, Dict, Union, Any
+
+
+def _flat_bottom_expression(radius: str, stiffness: str, squared_distance: str) -> str:
+    # q=0 has exactly zero energy and force, including the radius=0 limit.
+    # The inactive sqrt branch uses a finite placeholder only at q=0; adding
+    # an epsilon to all distances would instead change the physical potential.
+    return (
+        f"select(q, step(r-{radius})*0.5*{stiffness}*(r-{radius})^2, 0);"
+        f"r=sqrt(q+delta(q));q={squared_distance}"
+    )
 
 
 class ForceFieldManager:
@@ -90,16 +101,17 @@ class ForceFieldManager:
             if force.__class__.__name__ == "CustomNonbondedForce":
                 force.setNonbondedMethod(self.nonbonded_method)
                 force.setCutoffDistance(self.nonbonded_cutoff)
-                print(f"Updated nonbonded method for {name} to {method}.")
                 self.logger.info(f"Updated nonbonded method for {name} to {method}.")
 
     def register_force(self, force_obj: object, name: str, **kwargs: Any) -> None:
+        if name in self.forceDict:
+            raise ValueError(f"Force name already registered: {name}")
         if (
             self.exclude_bonds_from_NonBonded
             and force_obj.__class__.__name__ == "CustomNonbondedForce"
         ):
             force_obj.createExclusionsFromBonds(
-                [[int(bond[0].id), int(bond[1].id)] for bond in self.topology.bonds()],
+                [[bond[0].index, bond[1].index] for bond in self.topology.bonds()],
                 1,
             )
             self.logger.info("Added exclusions from bonded monomers.")
@@ -111,29 +123,33 @@ class ForceFieldManager:
 
     def add_exclusions_from_bonds(self, force: object) -> None:
         for bond in self.topology.bonds():
-            force.addExclusion(int(bond[0].id), int(bond[1].id))
+            force.addExclusion(bond[0].index, bond[1].index)
 
-    def _isForceDictEqualSystemForces(self) -> bool:
-        forcesInDict = [x.this for x in self.forceDict.values()]
-        forcesInSystem = [x.this for x in self.system.getForces()]
-        return len(forcesInDict) == len(forcesInSystem) and all(
-            f in forcesInSystem for f in forcesInDict
-        )
+
 
     def _getForceIndex(self, forceName: str) -> int:
-        return [key for key, item in self.force_name_map.items() if item == forceName][
-            0
-        ]
+        target = self.forceDict[forceName]
+        for index, force in enumerate(self.system.getForces()):
+            if force.this == target.this:
+                return index
+        raise RuntimeError(f"Registered force is missing from System: {forceName}")
+
+    def _refresh_force_names(self) -> None:
+        names = {int(force.this): name for name, force in self.forceDict.items()}
+        self.force_name_map = {
+            index: names[int(force.this)]
+            for index, force in enumerate(self.system.getForces())
+            if int(force.this) in names
+        }
 
     def removeForce(self, context: object, forceName: str) -> None:
         if forceName in self.forceDict:
             self.system.removeForce(self._getForceIndex(forceName))
             del self.forceDict[forceName]
+            self._refresh_force_names()
             context.reinitialize(preserveState=True)
             self.logger.info(f"Removed {forceName} from the system!")
-            assert (
-                self._isForceDictEqualSystemForces()
-            ), "Forces in forceDict should be the same as in the system!"
+
         else:
             self.logger.warning(f"The system does not have force {forceName}!!")
             self.logger.warning(
@@ -180,7 +196,7 @@ class ForceFieldManager:
         bond_force.setForceGroup(group)
         num_bonds = 0
         for bond in self.topology.bonds():
-            bond_force.addBond(int(bond[0].id), int(bond[1].id), r0, k)
+            bond_force.addBond(bond[0].index, bond[1].index, r0, k)
             num_bonds += 1
         self.logger.info(
             f"Adding {num_bonds} harmonic bonds with r0={r0}, k={k}, group={group}"
@@ -197,7 +213,7 @@ class ForceFieldManager:
 
         bonded_neighbors = {atom.index: [] for atom in self.topology.atoms()}
         for bond in self.topology.bonds():
-            a, b = int(bond[0].id), int(bond[1].id)
+            a, b = bond[0].index, bond[1].index
             bonded_neighbors[a].append(b)
             bonded_neighbors[b].append(a)
 
@@ -234,7 +250,7 @@ class ForceFieldManager:
         fene_force.addGlobalParameter("R0_fene", R0)
 
         for bond in self.topology.bonds():
-            fene_force.addBond(int(bond[0].id), int(bond[1].id), ())
+            fene_force.addBond(bond[0].index, bond[1].index, ())
 
         fene_force.setForceGroup(group)
         self.register_force(fene_force, "FENEBonds")
@@ -250,8 +266,7 @@ class ForceFieldManager:
             f"Adding Harmonic Trap with kr={kr}, center={center}, force group={group}"
         )
         restraintForce = CustomExternalForce(
-            "0.5 * k_harm_trap * r * r; "
-            "r = sqrt( (x - x0_trap)^2 + (y - y0_trap)^2 + (z - z0_trap)^2 )"
+            "0.5*k_harm_trap*((x-x0_trap)^2+(y-y0_trap)^2+(z-z0_trap)^2)"
         )
         restraintForce.addGlobalParameter("k_harm_trap", kr)
         restraintForce.addGlobalParameter("x0_trap", center[0])
@@ -272,13 +287,14 @@ class ForceFieldManager:
         group: int = 1,
     ) -> None:
         """Adds a flat-bottom harmonic potential to confine particles inside a spherical boundary."""
+        if not np.isfinite(r0) or r0 < 0:
+            raise ValueError("r0 radius must be finite and nonnegative")
         self.logger.info("-" * 50)
         self.logger.info("Adding Flat-Bottom Harmonic potential with parameters:")
         self.logger.info(f"k = {k}, r0 = {r0}, group = {group}")
 
-        energy_expr = (
-            "step(r - rRes) * 0.5 * kR * (r - rRes)^2;"
-            "r = sqrt((x - x0)^2 + (y - y0)^2 + (z - z0)^2)"
+        energy_expr = _flat_bottom_expression(
+            "rRes", "kR", "(x-x0)^2+(y-y0)^2+(z-z0)^2"
         )
 
         restraintForce = CustomExternalForce(energy_expr)
@@ -330,6 +346,8 @@ class ForceFieldManager:
 
         if any(idx < 0 or idx >= n_atoms for idx in particle_indices):
             raise ValueError(f"One or more indices are out of range (0..{n_atoms-1})")
+        if not np.all(np.isfinite(r0s)) or np.any(np.asarray(r0s) < 0):
+            raise ValueError("r0 radii must be finite and nonnegative")
 
         self.logger.info("-" * 50)
         self.logger.info(
@@ -338,9 +356,8 @@ class ForceFieldManager:
         self.logger.info(f"Group = {group}, Num particles = {len(particle_indices)}")
 
         # Energy expression: flat-bottom harmonic
-        energy_expr = (
-            "step(r - rRes) * 0.5 * kR * (r - rRes)^2;"
-            "r = sqrt((x - x0)^2 + (y - y0)^2 + (z - z0)^2)"
+        energy_expr = _flat_bottom_expression(
+            "rRes", "kR", "(x-x0)^2+(y-y0)^2+(z-z0)^2"
         )
 
         restraintForce = CustomExternalForce(energy_expr)
@@ -370,8 +387,13 @@ class ForceFieldManager:
     ) -> None:
         """
         Adds a cylindrical confinement potential to the system. Particles are confined within
-        a cylinder defined by radius in the xy-plane and height along z.
+        radius ``r_cyl`` in the xy-plane and half-height ``z_cyl`` along z.
+        The axial confinement vanishes for ``-z_cyl <= z <= z_cyl``.
         """
+        if not np.isfinite(r_cyl) or r_cyl < 0:
+            raise ValueError("r_cyl radius must be finite and nonnegative")
+        if not np.isfinite(z_cyl) or z_cyl < 0:
+            raise ValueError("z_cyl half-height must be finite and nonnegative")
         self.logger.info("-" * 50)
         self.logger.info("Adding Cylindrical Confinement force:")
         self.logger.info(
@@ -379,9 +401,8 @@ class ForceFieldManager:
         )
 
         energy_expr = (
-            "step(r_xy-r_cyl)*0.5*k_cyl*(r_xy-r_cyl)^2 + "
-            "step(abs(z)-z_cyl)*0.5*k_cyl*(abs(z)-z_cyl)^2; "
-            "r_xy=sqrt(x^2+y^2)"
+            "step(abs(z)-z_cyl)*0.5*k_cyl*(abs(z)-z_cyl)^2 + "
+            + _flat_bottom_expression("r_cyl", "k_cyl", "x^2+y^2")
         )
 
         confinement_force = CustomExternalForce(energy_expr)
@@ -396,29 +417,68 @@ class ForceFieldManager:
         self.register_force(confinement_force, "CylindricalConfinement")
 
     def add_self_avoidance(
-        self, Ecut: float = 4.0, k: float = 5.0, r: float = 1.0, group: int = 2
+        self, Ecut: float = 4.0, k: float = 5.0, r: float = 1.0, group: int = 2,
+        *, radii: Optional[Union[List[float], np.ndarray]] = None,
     ) -> None:
         """
         Adds soft-core self-avoidance force.
+        
+        Args:
+            Ecut (float): Energy cutoff parameter. Default = 4.0.
+            k (float): Steepness of the soft-core repulsion. Default = 5.0.
+            r (float): Old scalar parameter representing the uniform contact distance 
+                       (diameter) between any two identical beads. If provided without `radii`, 
+                       all beads share this same interaction distance. Default = 1.0.
+            radii (array-like, optional): Array of individual bead radii. If provided, 
+                       the interaction distance between bead i and bead j will be computed 
+                       dynamically as `r_rep_i + r_rep_j`. This enables heterogeneous 
+                       particle sizes. When this is passed, the scalar parameter `r` is ignored.
+            group (int): Force group for this force. Default = 2.
         """
-        repul_energy = "0.5 * Ecut * (1.0 + tanh((k_rep * (r_rep - r))))"
-        avoidance_force = CustomNonbondedForce(repul_energy)
-        avoidance_force.setForceGroup(group)
-        avoidance_force.setCutoffDistance(self.nonbonded_cutoff)
-        avoidance_force.setNonbondedMethod(self.nonbonded_method)
+        if radii is not None:
+            self.logger.info("Using per-particle 'radii' array. The scalar parameter 'r' will be ignored.")
+            repul_energy = "0.5 * Ecut * (1.0 + tanh((k_rep * (r_rep1 + r_rep2 - r))))"
+            avoidance_force = CustomNonbondedForce(repul_energy)
+            avoidance_force.setForceGroup(group)
+            avoidance_force.setCutoffDistance(self.nonbonded_cutoff)
+            avoidance_force.setNonbondedMethod(self.nonbonded_method)
 
-        avoidance_force.addGlobalParameter("Ecut", Ecut)
-        avoidance_force.addGlobalParameter("r_rep", r)
-        avoidance_force.addGlobalParameter("k_rep", k)
+            avoidance_force.addGlobalParameter("Ecut", Ecut)
+            avoidance_force.addGlobalParameter("k_rep", k)
+            avoidance_force.addPerParticleParameter("r_rep")
 
-        num_particles = getattr(self, "num_particles", self.system.getNumParticles())
-        for _ in range(num_particles):
-            avoidance_force.addParticle(())
+            radii_array = np.asarray(radii, dtype=float)
+            num_particles = getattr(self, "num_particles", self.system.getNumParticles())
+            if len(radii_array) != num_particles:
+                raise ValueError("Length of radii array must match number of particles")
+            
+            for r_val in radii_array:
+                avoidance_force.addParticle([r_val])
+                
+            self.logger.info("Adding Self-avoidance force with parameters:")
+            self.logger.info(
+                f"Ecut={Ecut}, k_rep={k}, radii array (unique: {np.unique(radii_array)}), cutoff={self.nonbonded_cutoff}, group={group}"
+            )
+        else:
+            repul_energy = "0.5 * Ecut * (1.0 + tanh((k_rep * (r_rep - r))))"
+            avoidance_force = CustomNonbondedForce(repul_energy)
+            avoidance_force.setForceGroup(group)
+            avoidance_force.setCutoffDistance(self.nonbonded_cutoff)
+            avoidance_force.setNonbondedMethod(self.nonbonded_method)
 
-        self.logger.info("Adding Self-avoidance force with parameters:")
-        self.logger.info(
-            f"Ecut={Ecut}, k_rep={k}, r_rep={r}, cutoff={self.nonbonded_cutoff}, group={group}"
-        )
+            avoidance_force.addGlobalParameter("Ecut", Ecut)
+            avoidance_force.addGlobalParameter("r_rep", r)
+            avoidance_force.addGlobalParameter("k_rep", k)
+
+            num_particles = getattr(self, "num_particles", self.system.getNumParticles())
+            for _ in range(num_particles):
+                avoidance_force.addParticle(())
+
+            self.logger.info("Adding Self-avoidance force with parameters:")
+            self.logger.info(
+                f"Ecut={Ecut}, k_rep={k}, r={r} (uniform diameter), cutoff={self.nonbonded_cutoff}, group={group}"
+            )
+
         self.register_force(avoidance_force, "SelfAvoidance")
 
     def add_lennard_jones_force(
@@ -521,30 +581,57 @@ class ForceFieldManager:
         )
         self.register_force(wca_force, "WCA")
 
-    def add_LJ_repulsion(self, sigma: float = 1.0, group: int = 6) -> None:
+    def add_LJ_repulsion(
+        self, sigma: float = 1.0, group: int = 6,
+        *, radii: Optional[Union[List[float], np.ndarray]] = None,
+    ) -> None:
         """
         Adds hard-core self-avoidance with a simple repulsive Lennard-Jones potential.
 
         Args:
-            sigma (float): LJ sigma parameter. Default = 1.0
+            sigma (float): LJ sigma parameter. Default = 1.0. Used as uniform diameter.
+            radii (array-like, optional): Array of individual bead radii. If provided, `sigma` is ignored.
             group (int): Force group for this force. Default = 6
         """
-        repul_energy = "(sigma / r) ^ 12"
-        hard_repel_force = CustomNonbondedForce(repul_energy)
-        hard_repel_force.setForceGroup(group)
-        hard_repel_force.setCutoffDistance(self.nonbonded_cutoff)
-        hard_repel_force.setNonbondedMethod(self.nonbonded_method)
+        if radii is not None:
+            self.logger.info("Using per-particle 'radii' array. The scalar parameter 'sigma' will be ignored.")
+            repul_energy = "(sigma_LJ / r) ^ 12; sigma_LJ = sigma1 + sigma2"
+            hard_repel_force = CustomNonbondedForce(repul_energy)
+            hard_repel_force.setForceGroup(group)
+            hard_repel_force.setCutoffDistance(self.nonbonded_cutoff)
+            hard_repel_force.setNonbondedMethod(self.nonbonded_method)
 
-        hard_repel_force.addGlobalParameter("sigma", sigma)
+            hard_repel_force.addPerParticleParameter("sigma")
 
-        num_particles = getattr(self, "num_particles", self.system.getNumParticles())
-        for _ in range(num_particles):
-            hard_repel_force.addParticle(())
+            radii_array = np.asarray(radii, dtype=float)
+            num_particles = getattr(self, "num_particles", self.system.getNumParticles())
+            if len(radii_array) != num_particles:
+                raise ValueError("Length of radii array must match number of particles")
 
-        self.logger.info("Adding Hard-core repulsion force with parameters:")
-        self.logger.info(
-            f"sigma={sigma}, cutoff={self.nonbonded_cutoff}, group={group}"
-        )
+            for s_val in radii_array:
+                hard_repel_force.addParticle([s_val])
+
+            self.logger.info("Adding Hard-core repulsion force with parameters:")
+            self.logger.info(
+                f"radii array (unique: {np.unique(radii_array)}), cutoff={self.nonbonded_cutoff}, group={group}"
+            )
+        else:
+            repul_energy = "(sigma / r) ^ 12"
+            hard_repel_force = CustomNonbondedForce(repul_energy)
+            hard_repel_force.setForceGroup(group)
+            hard_repel_force.setCutoffDistance(self.nonbonded_cutoff)
+            hard_repel_force.setNonbondedMethod(self.nonbonded_method)
+
+            hard_repel_force.addGlobalParameter("sigma", sigma)
+
+            num_particles = getattr(self, "num_particles", self.system.getNumParticles())
+            for _ in range(num_particles):
+                hard_repel_force.addParticle(())
+
+            self.logger.info("Adding Hard-core repulsion force with parameters:")
+            self.logger.info(
+                f"sigma={sigma} (uniform diameter), cutoff={self.nonbonded_cutoff}, group={group}"
+            )
 
         self.register_force(hard_repel_force, "HardCoreLJ")
 
@@ -552,8 +639,8 @@ class ForceFieldManager:
         self,
         interaction_matrix: Union[List[List[float]], np.ndarray],
         type_labels: List[str],
-        mu: float = 5.0,
-        rc: float = 1.5,
+        mu: float = 2.0,
+        rc: float = 2.0,
         group: int = 5,
         verbose: bool = True,
     ) -> None:
@@ -571,7 +658,7 @@ class ForceFieldManager:
         self.mu = mu
         self.rc = rc
 
-        type_list = [atom.element for atom in self.topology.atoms()]
+        type_list = [_atom_type_label(atom) for atom in self.topology.atoms()]
         used_types = sorted(set(type_list))
         self.logger.info("-" * 50)
         self.logger.info(
@@ -653,6 +740,7 @@ class ForceFieldManager:
         return type_labels, interaction_matrix
 
     def _initialize_mono_pos_constraint(self, group: int) -> None:
+
         constraint_energy = (
             "0.5 * k_constraint * dist ^ 2 ;"
             "dist = sqrt((x - x_con) ^ 2  + (y - y_con) ^ 2 + (z - z_con) ^ 2)"
@@ -674,6 +762,7 @@ class ForceFieldManager:
         k: float = 50.0,
         group: int = 8,
     ) -> None:
+        # Simulate optical tweezer potential trapping a single monomer
         if "PosConstraint" not in self.forceDict.keys():
             self._initialize_mono_pos_constraint(group)
 
@@ -696,3 +785,55 @@ class ForceFieldManager:
             self._initialize_force_z_axis(group)
 
         self.forceDict["zAxialPull"].addParticle(int(mono_id), [float(fz), float(k_xy)])
+
+    def _initialize_oscillatory_tweezer(self, group: int) -> None:
+        energy = (
+            "0.5 * k_ot * ( (x - (x0 + A * cos(omega * t)))^2 + (y - y0)^2 + (z - z0)^2 )"
+        )
+        tweezer_force = CustomExternalForce(energy)
+        tweezer_force.addGlobalParameter("t", 0.0)
+        tweezer_force.addPerParticleParameter("k_ot")
+        tweezer_force.addPerParticleParameter("A")
+        tweezer_force.addPerParticleParameter("omega")
+        tweezer_force.addPerParticleParameter("x0")
+        tweezer_force.addPerParticleParameter("y0")
+        tweezer_force.addPerParticleParameter("z0")
+        tweezer_force.setForceGroup(group)
+        self.register_force(tweezer_force, "OscillatoryTweezer")
+
+    def apply_oscillatory_tweezer(
+        self,
+        mono_id: int,
+        k_ot: float,
+        A: float,
+        omega: float,
+        pos: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+        group: int = 10,
+    ) -> None:
+        """
+        Applies a time-dependent oscillatory optical tweezer potential to a particle.
+        The trap oscillates along the X-axis: x_trap(t) = x0 + A * cos(omega * t).
+
+        Add the force before simulation_setup(). Use advance_time=True with an
+        active integrator to advance the shared Context parameter ``t`` every
+        step, or update ``context.setParameter('t', current_time)`` manually.
+        Parameters use OpenMM internal units: nm, ps, and kJ/mol.
+        """
+        if isinstance(mono_id, (bool, np.bool_)) or not isinstance(mono_id, (int, np.integer)):
+            raise ValueError("mono_id must be an integer particle index")
+        if not 0 <= mono_id < self.num_particles:
+            raise ValueError("mono_id is outside the topology particle range")
+        if not isinstance(group, (int, np.integer)) or not 0 <= group <= 31:
+            raise ValueError("Force group must be an integer between 0 and 31")
+        parameters = np.asarray([k_ot, A, omega, *pos], dtype=float)
+        if parameters.shape != (6,) or not np.all(np.isfinite(parameters)):
+            raise ValueError("Trap parameters must be finite and pos must contain three coordinates")
+        if k_ot < 0:
+            raise ValueError("Trap stiffness k_ot must be nonnegative")
+        if "OscillatoryTweezer" not in self.forceDict.keys():
+            self._initialize_oscillatory_tweezer(group)
+
+        self.forceDict["OscillatoryTweezer"].addParticle(
+            int(mono_id),
+            [float(k_ot), float(A), float(omega), float(pos[0]), float(pos[1]), float(pos[2])],
+        )

@@ -8,7 +8,12 @@
 
 import numpy as np
 import os
+from pathlib import Path
+from openmm.app import Topology
 from .utilities import LogManager
+from .topology import _read_contour_table, _topology_contours
+from .traj_utils import Trajectory, _sorted_frame_keys, _orthorhombic_lengths
+from scipy.linalg import toeplitz
 from scipy.ndimage import median_filter, uniform_filter
 
 # from sklearn.preprocessing import normalize
@@ -16,14 +21,54 @@ from scipy.spatial.distance import pdist, squareform
 import h5py
 from typing import Optional
 
-# from .traj_utils import Trajectory
+from ._backend import (
+    CUPY_AVAILABLE,
+    cp,
+    free_cupy_memory_pool,
+    resolve_array_backend,
+)
 
-try:
-    import cupy as cp
 
-    CUPY_AVAILABLE = True
-except ImportError:
-    CUPY_AVAILABLE = False
+def _contact_contours(size, topology, source):
+    """Resolve an explicit topology or the topology associated with a source file."""
+    if topology is None and source is None:
+        return None
+    if not isinstance(topology, Topology):
+        path = Path(topology if topology is not None else source)
+        if path.suffix.lower() in {".cndb", ".h5", ".hdf5"} or h5py.is_hdf5(path):
+            with h5py.File(path, "r") as handle:
+                embedded = Trajectory._load_topology_from_h5(handle)
+            if topology is not None and embedded is None:
+                raise ValueError(f"No embedded topology in {path}")
+            topology = embedded
+        elif topology is not None:
+            return _read_contour_table(path, size)
+        if topology is None:
+            sidecar = path.with_name("topology.txt")
+            return _read_contour_table(sidecar, size) if sidecar.is_file() else None
+    if topology.getNumAtoms() != size:
+        raise ValueError("Topology atom count must match the contact matrix")
+    return _topology_contours(topology)
+
+
+def _contact_neighbor_indices(size, contours):
+    if contours is None:
+        # Historical matrix-only convention: include the endpoint bond, but
+        # calibrate on the unwrapped second diagonal to reproduce old maps.
+        i = np.arange(size - 1)
+        return (np.append(i, 0), np.append(i + 1, size - 1)), (i[:-1], i[:-1] + 2)
+
+    first, second = set(), set()
+    for beads, closed in contours:
+        first.update(zip(beads, beads[1:]))
+        second.update(zip(beads, beads[2:]))
+        if closed and len(beads) > 2:
+            first.add((beads[0], beads[-1]))
+            second.add((beads[0], beads[-2]))
+            second.add((beads[1], beads[-1]))
+    # Ring triangles have no second neighbors; four-bead rings have two.
+    second.difference_update(first)
+    return [np.asarray(sorted(pairs), dtype=np.intp).reshape(-1, 2).T for pairs in (first, second)]
 
 
 class HiCManager:
@@ -34,24 +79,25 @@ class HiCManager:
         """
         HiCManager to handle Hi-C contact maps from file, array, or generate random.
 
-        Args:
-            hicmap (str, np.ndarray, int): Path to .txt file, 2D NumPy array, or integer to generate.
-            random_max_value (int): Max value for random Hi-C generation (default: 10).
+        Inputs are passed to get_numpy_from_hic. Random maps have values in
+        [0, 1), are symmetric, and exclude self contacts on the diagonal.
         """
         self.logger = logger or LogManager().get_logger(__name__)
+        self.hic_map = None
 
     def _remove_neighbor(self, hicmap, k):
-        if isinstance(k, int):
-            res = hicmap - np.diagflat(np.diag(hicmap, k=k), k=k)
-
-        elif isinstance(k, list):
-            for idx in k:
-                res = hicmap - np.diagflat(np.diag(hicmap, k=idx), k=idx)
-        elif isinstance(k, float):
-            self.logger.error("k should be an int or list of ints!")
-
-        res = np.triu(res) + np.triu(res, k=1).T
-        return res
+        offsets = [k] if isinstance(k, (int, np.integer)) else k
+        if not isinstance(offsets, list) or any(not isinstance(i, (int, np.integer)) for i in offsets):
+            raise ValueError("k must be an integer or a list of integers")
+        res = np.array(hicmap, copy=True)
+        for offset in offsets:
+            offset = abs(offset)
+            if offset >= len(res):
+                continue
+            rows = np.arange(len(res)-offset)
+            res[rows, rows+offset] = 0
+            res[rows+offset, rows] = 0
+        return np.triu(res) + np.triu(res, k=1).T
 
     def filter_matrix(self, matrix, window_size=3, method="median", padding="wrap"):
         """
@@ -99,134 +145,116 @@ class HiCManager:
         normalization_factors = np.sqrt(np.outer(row_sums, col_sums))
 
         # Normalize each element
-        A_normalized = A / normalization_factors
+        A_normalized = np.divide(
+            A, normalization_factors, out=np.zeros_like(normalization_factors, dtype=float),
+            where=normalization_factors != 0,
+        )
 
         return A_normalized
 
     def get_flat_matrix(self, mat):
         """
-        Get the averaged Hi-C map.
-        Normalize pairwise contact frequencies by the average frequency between similarly distant genomic loci.
+        Return a symmetric matrix of means by genomic separation.
 
-        Args:
-            mat (np.ndarray): Input Hi-C contact matrix.
-            tol (float): Tolerance to avoid division by zero, default is 1e-8.
+        Each upper diagonal contributes its mean to both mirrored diagonals.
+        Integer counts are promoted to preserve fractional means.
 
         Returns:
             np.ndarray: Averaged Hi-C contact matrix.
         """
-        avg_mat = np.zeros(mat.shape)
-
-        # Loop through each diagonal of the matrix
-        for i in range(mat.shape[0]):
-            # Normalize diagonal values by the average frequency and add to avg_mat
-            avg_mat += np.diagflat(
-                np.nanmean(np.diag(mat, k=i)) * np.ones(len(np.diag(mat, k=i))), i
-            )
-
-        # Reflect the upper triangle to the lower triangle to make it symmetric
-        avg_mat = avg_mat.T + np.triu(avg_mat, 1)
-
-        return avg_mat
+        mat = np.asarray(mat)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+            raise ValueError("Expected a square contact matrix")
+        dtype = mat.dtype if np.issubdtype(mat.dtype, np.inexact) else np.float64
+        means = np.array([np.nanmean(mat.diagonal(k)) for k in range(len(mat))], dtype=dtype)
+        # Supply both axes so the lower triangle mirrors the upper exactly.
+        return toeplitz(means, means)
 
     def update_kth_neighbor(self, matrix, k, val):
-        res = (
-            matrix
-            - np.diagflat(np.diag(matrix, k=k), k=k)
-            - np.diagflat(np.diag(matrix, k=-k), k=-k)
-            + np.diagflat(np.ones(len(np.diag(matrix, k=k))) * val, k=k)
-            + np.diagflat(np.ones(len(np.diag(matrix, k=-k))) * val, k=-k)
-        )
+        res = matrix.copy()
+        n = matrix.shape[0]
+        k = abs(k)
+        idx = np.arange(n - k)
+        res[idx, idx + k] = val
+        res[idx + k, idx] = val
         return res
 
     def normalize_by_kth_neighbors(self, matrix, k):
         res = matrix / np.nanmean(np.diag(matrix, k=k))
         return res
 
-    def normalize_hic(self, matrix, p2=0.5):
-        res = self.filter_matrix(matrix, window_size=1)
-        res = self._remove_neighbor(res, k=[0, 1])
-        res[0, -1] = 0.0
-        res[-1, 0] = 0.0
-        print("Symmetric:", self.check_symmetric(res))
+    def normalize_hic(self, matrix, p2=0.5, *, topology=None):
+        """Set contour neighbors to one and mean second-neighbor contact to p2.
+
+        Supply an OpenMM Topology, a chromdyn topology table or a CNDB with
+        embedded topology in matrix bead order. A text contact-map path also
+        discovers topology.txt beside it. An array alone uses legacy indexing.
+        """
+        source = None
+        if isinstance(matrix, (str, os.PathLike)):
+            source = matrix
+            matrix = self.get_numpy_from_hic(matrix)
+        return self._normalize_contacts(matrix, p2, topology, source)
+
+    def _normalize_contacts(self, matrix, p2, topology, source):
+        matrix = np.asarray(matrix)
+        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+            raise ValueError("Expected a square contact matrix")
+        if len(matrix) < 3:
+            raise ValueError("Need second-neighbor contacts to normalize Hi-C")
+        contours = _contact_contours(len(matrix), topology, source)
+        (i, j), (u, v) = _contact_neighbor_indices(len(matrix), contours)
+        if not len(u):
+            raise ValueError("Topology has no within-chain second-neighbor pairs")
+        # As in the historical reader, the upper triangle represents the map.
+        values = matrix if contours is None else matrix.astype(np.float64, copy=False)
+        res = np.triu(values, k=1)
+        res += res.T
+        res[i, j] = res[j, i] = 0
         res = self.symmetric_l1_normalization(res)
-        print("Symmetric:", self.check_symmetric(res))
-        # res = self.update_kth_neighbor(res, k=1, val=res.max())
-        second_neighbor_counts = np.mean(np.diag(res, k=2))
+        second_neighbor_counts = np.mean(res[u, v])
+        if not np.isfinite(second_neighbor_counts) or second_neighbor_counts <= 0:
+            raise ValueError("Mean second-neighbor contact must be finite and positive")
         res *= p2 / second_neighbor_counts
-        res = self.update_kth_neighbor(res, k=1, val=1.0)
-        res[0, -1] = 1.0
-        res[-1, 0] = 1.0
-        np.fill_diagonal(res, 0.0)
-        # res = self.normalize_by_kth_neighbors(res, k=1)
+        res[i, j] = res[j, i] = 1.0
         return res
 
-    def get_numpy_from_hic(self, hicmap, skiprows=0, skipcols=0):
+    def get_numpy_from_hic(self, hicmap, skiprows=0, skipcols=0, *, seed=42):
         """
         Attempts to load or generate Hi-C map based on the type of input.
 
         Args:
             hicmap (str, np.ndarray, int): Hi-C data source.
+            seed: Local random seed for a synthetic matrix requested by size.
         """
 
-        # First, try to interpret as a file path if it's a string
-        if isinstance(hicmap, str):
-            try:
-                if os.path.isfile(hicmap):
-                    if hicmap.endswith(".txt"):
-                        hic = np.loadtxt(hicmap, skiprows=skiprows, dtype=str)
-                        if skipcols == 1:
-                            hic = np.delete(hic, 0, axis=1)
-                        hic = np.array(hic, dtype=float)
-                        self.logger.info(
-                            f"Hi-C map loaded from file '{hicmap}' with shape {hic.shape}."
-                        )
-                        return hic  # Success, exit function
-                    else:
-                        self.logger.warning(
-                            f"File '{hicmap}' found but unsupported format. Expecting .txt."
-                        )
-                else:
-                    self.logger.warning(f"Path '{hicmap}' is not a valid file.")
-            except Exception as e:
-                self.logger.error(f"Failed to load Hi-C map from file '{hicmap}': {e}")
-
-        # If not a valid file or failed, check if it's a NumPy array
-        if isinstance(hicmap, np.ndarray):
-            try:
-                if hicmap.ndim != 2:
-                    raise ValueError(
-                        f"Provided NumPy array must be 2D. Got shape: {hicmap.shape}"
-                    )
-                hic = hicmap
-                self.logger.info(
-                    f"Hi-C map loaded from NumPy array with shape {hicmap.shape}."
-                )
-                return hic  # Success, exit function
-            except Exception as e:
-                self.logger.error(f"Failed to use provided NumPy array: {e}")
-
-        # If not an array, check if it's an integer for random generation
-        if isinstance(hicmap, int):
-            try:
-                if hicmap <= 0:
-                    raise ValueError(
-                        "Integer for Hi-C map generation must be positive."
-                    )
-                random_map = np.random.random(0, 1, size=(hicmap, hicmap))
-                hic = (random_map + random_map.T) // 2  # Make symmetric
-                # np.fill_diagonal(self.hic_map, 0)  # Optional: zero diagonal
-                self.logger.info(
-                    f"Random symmetric Hi-C map generated (size: {hicmap}x{hicmap}, max value: {self.random_max_value})."
-                )
-                return hic  # Success, exit function
-            except Exception as e:
-                self.logger.error(f"Failed to generate random Hi-C map: {e}")
-
-        # If none of the above succeeded, raise a clear error
-        raise TypeError(
-            f"[FATAL ERROR] Unable to interpret input '{hicmap}'. Must be path to '.txt' file, 2D NumPy array, or positive integer."
-        )
+        if isinstance(hicmap, (str, os.PathLike)):
+            if not os.fspath(hicmap).lower().endswith(".txt"):
+                raise ValueError("Expected a .txt Hi-C file")
+            if not isinstance(skipcols, (int, np.integer)) or skipcols < 0:
+                raise ValueError("skipcols must be a nonnegative integer")
+            if skipcols:
+                table = np.loadtxt(hicmap, skiprows=skiprows, dtype=str, ndmin=2)
+                if skipcols >= table.shape[1]:
+                    raise ValueError("skipcols must leave at least one contact column")
+                hic = table[:, skipcols:].astype(float)
+            else:
+                hic = np.loadtxt(hicmap, skiprows=skiprows, ndmin=2)
+        elif isinstance(hicmap, np.ndarray):
+            if hicmap.ndim != 2:
+                raise ValueError("Hi-C array must be two-dimensional")
+            hic = hicmap
+        elif isinstance(hicmap, (int, np.integer)):
+            if hicmap <= 0:
+                raise ValueError("Hi-C map size must be positive")
+            random_map = np.random.default_rng(seed).random(size=(hicmap, hicmap))
+            hic = (random_map + random_map.T) / 2
+            np.fill_diagonal(hic, 0)
+        else:
+            raise TypeError("Expected a .txt path, two-dimensional array, or positive integer")
+        self.hic_map = hic
+        self.logger.info("Loaded Hi-C map of shape %s", hic.shape)
+        return hic
 
     def get_hic_map(self):
         """Returns the loaded Hi-C map."""
@@ -265,117 +293,161 @@ class HiCManager:
 
     def cndb_to_numpy(self, traj_file, skip_frames=1):
         self.logger.info("Loading trajectory ...")
-        xyz = []
         with h5py.File(traj_file, "r") as pos:
-            frame_ids = []
-            for val in pos.keys():
-                try:
-                    step = int(val)
-                    frame_ids.append(step)
-                except ValueError:
-                    pass
-
-            for key in sorted(frame_ids):
-                xyz.append(pos[str(key)])
-            xyz = np.array(xyz)[::skip_frames]
+            keys = self._selected_frame_keys(pos, skip_frames)
+            xyz = np.array([pos[key][...] for key in keys])
         self.logger.info(f"Trajectory shape: {xyz.shape}")
         return xyz
 
     @staticmethod
+    def _selected_frame_keys(handle, stride):
+        if not isinstance(stride, (int, np.integer)) or stride < 1:
+            raise ValueError("skip_frames must be a positive integer")
+        keys = _sorted_frame_keys(handle)[::stride]
+        if not keys:
+            raise ValueError("No trajectory frames found in CNDB file")
+        return keys
+
+    @staticmethod
     def _divide_into_subtraj(xyz, num_proc):
-        sub_frames = xyz.shape[0] // num_proc
-        inputs = [
-            xyz[ii * sub_frames : (ii + 1) * sub_frames, :, :] for ii in range(num_proc)
-        ]
-        return inputs
+        return [chunk for chunk in np.array_split(xyz, num_proc) if len(chunk)]
+
+    def _resolve_platform(self, platform):
+        use_gpu, _ = resolve_array_backend(
+            platform,
+            cupy_available=CUPY_AVAILABLE,
+            cupy_module=cp,
+            logger=self.logger,
+            warn_on_fallback=False,
+        )
+        return "CUDA" if use_gpu else "CPU"
 
     def gen_hic_from_cndb(
         self,
         traj_file,
-        mu,
-        rc,
+        mu = 2.0,
+        rc = 2.0,
         p=None,
         platform="CPU",
-        parallel: bool = True,  # RE-INTRODUCED this parameter
+        parallel: bool = True,
         skip_frames=1,
         batch_size: Optional[int] = None,
+        *,
+        normalize=False,
+        topology=None,
+        p2=0.5,
+        gpu_contact_function="tanh",
     ):
         """
-        (Version 3.1: Corrected handling of the 'parallel' parameter for CPU mode)
-        Generates a Hi-C matrix from a CNDB trajectory file.
-
-        Args:
-            ... (your existing args)
-            platform (str): The computation platform. 'CPU' (default) or 'CUDA'.
-            parallel (bool): If platform is 'CPU', this flag determines whether to use
-                            multiprocessing (True) or run serially (False).
-                            Defaults to True.
-            skip_frames (int): ...
-            batch_size (int, optional): If platform is 'CUDA', specifies the number of frames
-                                        to process in each GPU batch for memory efficiency.
-                                        If None, processes all frames at once.
+        Generate a nonperiodic contact map from numerically sorted CNDB frames.
+        `skip_frames` is an ordinal stride. The CPU reader streams one frame
+        at a time, including when the legacy `parallel` argument is True.
+        CUDA transfers up to `batch_size` frames at once (default at most 256).
+        CUDA uses FP32 after host-side centering. gpu_contact_function="tanh"
+        preserves the original formula. "sigmoid" reduces cancellation for
+        rare contacts. CPU and CPU fallback retain their FP64 calculation.
+        The cutoff `rc` uses the trajectory's coordinate units.
+        Set `normalize=True` to normalize using an explicit topology, then the
+        embedded CNDB topology, then an adjacent topology.txt, in that order.
+        With no topology, normalization uses the historical matrix convention.
         """
-        xyz = self.cndb_to_numpy(traj_file, skip_frames=skip_frames)
-
+        _check_gpu_contact_function(gpu_contact_function)
+        platform = self._resolve_platform(platform)
         if platform.upper() == "CPU" and batch_size is not None:
             self.logger.warning(
                 "`batch_size` is specified but `platform` is 'CPU'. The batching parameter will be ignored."
             )
 
-        if platform.upper() == "CUDA":
-            if CUPY_AVAILABLE and cp.cuda.runtime.getDeviceCount() > 0:
-                self.logger.info("Computing HiC on CUDA platform...")
-                hic = _calc_HiC_from_traj_array_gpu(
-                    xyz, mu, rc, p, boxes=None, batch_size=batch_size
-                )  # force boxes=None to avoid PBC image included
-                self.logger.info(f"Generated HiC matrix of shape: {hic.shape}")
-            else:
-                self.logger.warning(
-                    "CUDA platform selected, but CuPy/GPU not available. Falling back to CPU."
-                )
-                platform = "CPU"
-
         if platform.upper() == "CPU":
-            serialize = not parallel  # Directly use the 'parallel' flag
-
             if parallel:
-                try:
-                    import multiprocessing
+                self.logger.warning(
+                    "CPU HiC now streams CNDB frames to avoid OOM; multiprocessing is disabled for this path."
+                )
 
-                    # This logic is now correctly controlled by the 'parallel' parameter
-                    multiprocessing.set_start_method("spawn", force=True)
-                    num_proc = min(
-                        multiprocessing.cpu_count(), 32, 1 + xyz.shape[0] // 10
-                    )
-                    subtraj_list = self._divide_into_subtraj(xyz, num_proc)
+            self.logger.info("Computing HiC serially on CPU with streaming CNDB reads...")
+            hic = self._gen_hic_from_cndb_streaming(
+                traj_file=traj_file,
+                mu=mu,
+                rc=rc,
+                p=p,
+                skip_frames=skip_frames,
+            )
+        else:
+            self.logger.info("Computing HiC on CUDA platform with streaming CNDB reads...")
+            hic = self._gen_hic_from_cndb_gpu_streaming(
+                traj_file=traj_file,
+                mu=mu,
+                rc=rc,
+                p=p,
+                skip_frames=skip_frames,
+                batch_size=batch_size,
+                gpu_contact_function=gpu_contact_function,
+            )
+        self.logger.info(f"Generated HiC matrix of shape: {hic.shape}")
+        return self._normalize_contacts(hic, p2, topology, traj_file) if normalize else hic
+
+    def _gen_hic_from_cndb_streaming(
+        self,
+        traj_file,
+        mu=2.0,
+        rc=2.0,
+        p=None,
+        skip_frames=1,
+        progress_interval=50000,
+    ):
+        self.logger.info("Streaming trajectory from CNDB ...")
+        with h5py.File(traj_file, "r") as pos:
+            frame_keys = self._selected_frame_keys(pos, skip_frames)
+            n_beads = pos[frame_keys[0]].shape[0]
+            hic = np.zeros((n_beads, n_beads), dtype=np.float64)
+
+            for frame_count, frame_key in enumerate(frame_keys, start=1):
+                frame = pos[frame_key][...]
+                hic += _calc_prob(frame, mu, rc, p)
+                if progress_interval and frame_count % progress_interval == 0:
                     self.logger.info(
-                        f"Using multiprocessing on CPU. Dividing into {num_proc} processes."
+                        f"Streaming HiC progress: {frame_count}/{len(frame_keys)} frames"
                     )
 
-                    args_list = [(subtraj, mu, rc, p) for subtraj in subtraj_list]
-                    hic = np.zeros((xyz.shape[1], xyz.shape[1]), dtype=np.float32)
-
-                    with multiprocessing.Pool(processes=num_proc) as pool:
-                        total_frames = xyz.shape[0]
-                        results = pool.map(_wrap_calc, args_list)
-
-                        for i, subtraj in enumerate(subtraj_list):
-                            hic += results[i] * (subtraj.shape[0] / total_frames)
-
-                    self.logger.info(f"Generated HiC matrix of shape: {hic.shape}")
-
-                except (ModuleNotFoundError, RuntimeError) as e:
-                    self.logger.warning(
-                        f"Multiprocessing failed with error: {e}. Falling back to serial computation."
-                    )
-                    serialize = True
-
-            if serialize:
-                self.logger.info("Computing HiC serially on CPU...")
-                hic = _calc_HiC_from_traj_array(xyz, mu, rc, p)
-                self.logger.info(f"Generated HiC matrix of shape: {hic.shape}")
-
+        hic /= len(frame_keys)
+        self.logger.info(f"Trajectory frames processed: {len(frame_keys)}")
         return hic
+
+    def _gen_hic_from_cndb_gpu_streaming(
+        self,
+        traj_file,
+        mu=2.0,
+        rc=2.0,
+        p=None,
+        skip_frames=1,
+        batch_size: Optional[int] = None,
+        gpu_contact_function="tanh",
+    ):
+        """Stream CNDB frames in batches to GPU without loading full trajectory."""
+        if batch_size is not None and (not isinstance(batch_size, (int, np.integer)) or batch_size < 1):
+            raise ValueError("batch_size must be a positive integer")
+        with h5py.File(traj_file, "r") as pos:
+            frame_keys = self._selected_frame_keys(pos, skip_frames)
+            n_frames = len(frame_keys)
+            n_beads = pos[frame_keys[0]].shape[0]
+            chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
+            cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
+            diag_idx = cp.arange(n_beads)
+            try:
+                for start in range(0, n_frames, chunk_size):
+                    batch_keys = frame_keys[start : start + chunk_size]
+                    batch_np = np.empty((len(batch_keys), n_beads, 3), dtype=np.float64)
+                    for idx, frame_key in enumerate(batch_keys):
+                        batch_np[idx] = pos[frame_key][...]
+                    _accumulate_hic_gpu_batch(
+                        cumulative_prob, batch_np, mu, rc, p, None, diag_idx, gpu_contact_function
+                    )
+                    del batch_np
+                hic_matrix = cp.asnumpy(cumulative_prob / n_frames)
+            finally:
+                del cumulative_prob, diag_idx
+                _free_cupy_memory_pool()
+        return hic_matrix
 
     # =========================================================================
     # PBC Hi-C Generation (Fixed: GPU Summation & Precision)
@@ -390,6 +462,11 @@ class HiCManager:
         parallel=True,
         skip_frames=1,
         batch_size=None,
+        *,
+        normalize=False,
+        topology=None,
+        p2=0.5,
+        gpu_contact_function="tanh",
     ):
         """
         Generates a Hi-C matrix from a CNDB trajectory file using PBC (Minimum Image Convention)
@@ -406,110 +483,114 @@ class HiCManager:
             parallel (bool): Use multiprocessing for CPU.
             skip_frames (int): Stride for reading frames.
             batch_size (int): Batch size for GPU calculation.
+            gpu_contact_function: CUDA only. "tanh" (default) or "sigmoid"
+                for weak contacts. Both preserve any power-law tail.
+            normalize (bool): Apply the same topology-aware normalization as gen_hic_from_cndb.
+            topology: Optional OpenMM topology or topology file overriding the CNDB.
+            p2 (float): Target mean contact between second neighbors if normalized.
         """
-        # 1. Import the standard loader
-        try:
-            from .traj_utils import Trajectory
-        except ImportError:
-            # Fallback: assume it's in the same package or user handles imports
-            self.logger.warning(
-                "Could not import Trajectory from chromdyn_pbc.tools. Trying global scope."
-            )
-            # If Trajectory is not imported, this will raise NameError, which is expected behavior
-            # if the environment is not set up correctly.
+        from .traj_utils import Trajectory
 
+        _check_gpu_contact_function(gpu_contact_function)
+        platform = self._resolve_platform(platform)
         self.logger.info(f"Computing PBC Hi-C with mu={mu}, rc={rc}, p={p}...")
-
-        # 2. Load Data using Standard Class
-        traj = Trajectory(traj_file)
-
-        # Get Coordinates: (N_frames, N_beads, 3)
-        # traj.xyz handles the slicing internally via frames=[start, end, step]
-        xyz = traj.xyz(frames=[0, None, skip_frames])
-
-        # Get Box Vectors: (N_frames, 3, 3)
-        if traj.box_vectors is not None:
-            # Slice the box vectors to match the skip_frames of coordinates
-            boxes = traj.box_vectors[::skip_frames]
-            # Safety check: if box is all zeros, replace with huge number to disable PBC
-            norms = np.linalg.norm(boxes, axis=(1, 2))
-            if np.any(norms < 1e-6):
-                self.logger.warning(
-                    "Found frames with zero box vectors. Disabling PBC for those frames."
-                )
-                boxes[norms < 1e-6] = np.eye(3) * 999999.9
-        else:
-            self.logger.warning("traj.box_vectors is None. Assuming infinite box.")
-            # Create dummy huge boxes to effectively disable PBC
-            boxes = np.tile(np.eye(3) * 999999.9, (xyz.shape[0], 1, 1))
-
-        # Close the trajectory file handle as we have loaded data into memory
-        traj.close()
-
-        self.logger.info(
-            f"Trajectory shape: {xyz.shape}, Box data shape: {boxes.shape}"
-        )
-
-        # 3. Computation (Dispatch to CPU/GPU)
-        hic = None
-
         # --- CUDA Platform ---
-        if platform.upper() == "CUDA":
-            if CUPY_AVAILABLE and cp.cuda.runtime.getDeviceCount() > 0:
-                self.logger.info("Computing PBC HiC on GPU...")
-                hic = _calc_HiC_from_traj_array_gpu(
-                    xyz, mu, rc, p, boxes, batch_size=batch_size
-                )
-            else:
-                self.logger.warning("CUDA not available. Falling back to CPU.")
-                platform = "CPU"
+        if platform == "CUDA":
+            hic = self._gen_pbc_hic_from_cndb_gpu_streaming(
+                traj_file=traj_file,
+                mu=mu,
+                rc=rc,
+                p=p,
+                skip_frames=skip_frames,
+                batch_size=batch_size,
+                gpu_contact_function=gpu_contact_function,
+            )
+            self.logger.info(f"Generated PBC HiC matrix of shape: {hic.shape}")
+            return self._normalize_contacts(hic, p2, topology, traj_file) if normalize else hic
 
-        # --- CPU Platform ---
-        if platform.upper() == "CPU":
-            if parallel:
-                try:
-                    import multiprocessing
+        traj = Trajectory(traj_file)
+        try:
+            if normalize and topology is None:
+                topology = traj.topology
+            xyz = traj.xyz(frames=[0, None, skip_frames])
+            if not len(xyz):
+                raise ValueError("No trajectory frames selected")
+            boxes = None if traj.box_vectors is None else traj.box_vectors[::skip_frames]
+            boxes = _contact_box_lengths(boxes, len(xyz))
+        finally:
+            traj.close()
 
-                    multiprocessing.set_start_method("spawn", force=True)
-                    num_proc = min(
-                        multiprocessing.cpu_count(), 32, max(1, xyz.shape[0] // 10)
-                    )
+        self.logger.info("Trajectory shape: %s", xyz.shape)
 
-                    # Split both coordinates and boxes for multiprocessing
-                    sub_xyz_list = self._divide_into_subtraj(xyz, num_proc)
-                    sub_box_list = self._divide_into_subtraj(boxes, num_proc)
-
-                    self.logger.info(
-                        f"Using multiprocessing on CPU ({num_proc} processes)."
-                    )
-
-                    # Pass mu, rc, p to workers
-                    args_list = [
-                        (sub_xyz_list[i], sub_box_list[i], mu, rc, p)
-                        for i in range(num_proc)
-                    ]
-
-                    hic = np.zeros((xyz.shape[1], xyz.shape[1]), dtype=np.float32)
-
-                    with multiprocessing.Pool(processes=num_proc) as pool:
-                        results = pool.map(_wrap_calc_pbc, args_list)
-                        total_frames = xyz.shape[0]
-                        for i, res in enumerate(results):
-                            weight = sub_xyz_list[i].shape[0] / total_frames
-                            hic += res * weight
-
-                except Exception as e:
-                    self.logger.warning(
-                        f"Multiprocessing failed: {e}. Falling back to serial."
-                    )
-                    parallel = False
-
-            if not parallel:
-                self.logger.info("Computing PBC HiC serially on CPU...")
+        import multiprocessing
+        workers = min(multiprocessing.cpu_count(), 32, max(1, len(xyz) // 10)) if parallel else 1
+        if workers == 1:
+            hic = _calc_pbc_hic_cpu_serial(xyz, boxes, mu, rc, p)
+        else:
+            chunks = self._divide_into_subtraj(xyz, workers)
+            box_chunks = [None] * len(chunks) if boxes is None else self._divide_into_subtraj(boxes, workers)
+            args = [(chunk, box, mu, rc, p) for chunk, box in zip(chunks, box_chunks)]
+            try:
+                pool = multiprocessing.get_context("spawn").Pool(processes=workers)
+            except (OSError, RuntimeError) as exc:
+                self.logger.warning("Multiprocessing failed: %s. Falling back to serial.", exc)
                 hic = _calc_pbc_hic_cpu_serial(xyz, boxes, mu, rc, p)
+            else:
+                # Reduce float64 sums in partition order; round once at the public boundary.
+                total = np.zeros((xyz.shape[1], xyz.shape[1]), dtype=np.float64)
+                with pool:
+                    for partial in pool.imap(_wrap_calc_pbc, args):
+                        total += partial
+                hic = (total / len(xyz)).astype(np.float32)
 
         self.logger.info(f"Generated PBC HiC matrix of shape: {hic.shape}")
-        return hic
+        return self._normalize_contacts(hic, p2, topology, traj_file) if normalize else hic
+
+    def _gen_pbc_hic_from_cndb_gpu_streaming(
+        self,
+        traj_file,
+        mu=2.0,
+        rc=2.0,
+        p=None,
+        skip_frames=1,
+        batch_size: Optional[int] = None,
+        gpu_contact_function="tanh",
+    ):
+        """Stream CNDB frames and boxes in batches to GPU for PBC Hi-C."""
+        from .traj_utils import Trajectory
+
+        if batch_size is not None and (not isinstance(batch_size, (int, np.integer)) or batch_size < 1):
+            raise ValueError("batch_size must be a positive integer")
+
+        traj = Trajectory(traj_file)
+        try:
+            frame_positions = list(traj._frame_positions([0, None, skip_frames]))
+            if not frame_positions:
+                raise ValueError("No trajectory frames selected")
+            n_frames = len(frame_positions)
+            n_beads = traj.n_beads
+            boxes = None if traj.box_vectors is None else traj.box_vectors[frame_positions]
+            boxes_diag = _contact_box_lengths(boxes, n_frames)
+            chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
+            cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
+            diag_idx = cp.arange(n_beads)
+            try:
+                for start in range(0, n_frames, chunk_size):
+                    end = min(start + chunk_size, n_frames)
+                    batch_pos = np.empty((end - start, n_beads, 3), dtype=np.float64)
+                    for idx, frame_idx in enumerate(frame_positions[start:end]):
+                        batch_pos[idx] = traj.cndb[traj.frame_keys[frame_idx]][...]
+                    batch_box = None if boxes_diag is None else boxes_diag[start:end]
+                    _accumulate_hic_gpu_batch(
+                        cumulative_prob, batch_pos, mu, rc, p, batch_box, diag_idx, gpu_contact_function
+                    )
+                    del batch_pos
+                return cp.asnumpy(cumulative_prob / n_frames)
+            finally:
+                del cumulative_prob, diag_idx
+                _free_cupy_memory_pool()
+        finally:
+            traj.close()
 
 
 def _calc_prob(data, mu, rc, p=None):
@@ -534,101 +615,122 @@ def _calc_prob(data, mu, rc, p=None):
     # Compute condensed distance matrix (upper triangle of the distance matrix)
     r = pdist(data, metric="euclidean")
 
-    # Check if the power-law exponent 'p' is provided
+    return squareform(_contact_probability(r, mu, rc, p))
+
+
+def _contact_probability(r, mu, rc, p):
+    prob = 0.5 * (1 + np.tanh(mu * (rc - r)))
     if p is not None:
-        # If p is provided, use the original conditional logic
-        # applying sigmoid for r <= rc and power-law for r > rc.
-        f_condensed = np.where(
-            r <= rc, 0.5 * (1 + np.tanh(mu * (rc - r))), 0.5 * (rc / r) ** p
-        )
-    else:
-        # If p is None, apply only the sigmoid-like function to all distances.
-        f_condensed = 0.5 * (1 + np.tanh(mu * (rc - r)))
-
-    # Convert the condensed (1D) array back to a square symmetric matrix
-    f = squareform(f_condensed)
-    return f
+        tail = r > rc
+        prob[tail] = 0.5 * (rc / r[tail]) ** p
+    return prob
 
 
-def _calc_HiC_from_traj_array_gpu(traj, mu, rc, p=None, boxes=None, batch_size=None):
-    """
-    (Version 4.0: Final Universal Kernel)
-    Fully vectorized Hi-C calculation on GPU using CuPy.
-    Handles both PBC (if boxes provided) and Non-PBC (if boxes is None).
-    Uses 'Loop inside Batch' strategy to prevent OOM errors on large systems.
-    """
-    # Use float32 for storage/computation to save memory.
-    # If precision artifacts appear (white stripes), change to cp.float64.
-    dtype_gpu = cp.float32
+def _free_cupy_memory_pool() -> None:
+    free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
 
-    traj_cp = cp.array(traj, dtype=dtype_gpu)
-    n_frames, n_beads, _ = traj_cp.shape
 
-    # --- 1. PBC Setup ---
-    use_pbc = False
-    boxes_diag_cp = None
+def _check_gpu_contact_function(name):
+    if name not in ("tanh", "sigmoid"):
+        raise ValueError("gpu_contact_function must be 'tanh' or 'sigmoid'")
 
+
+def _center_gpu_frames(positions, boxes):
+    """Reduce offsets before rounding, without modifying caller-owned data."""
+    coords = np.asarray(positions, dtype=np.float64)
     if boxes is not None:
-        # Extract diagonals: (N_frames, 3)
-        boxes_diag = np.array([np.diag(b) for b in boxes])
+        # Anchor each frame to a bead before wrapping, so nearby beads on
+        # opposite sides of a large box stay close in the FP32 representation.
+        coords = coords - coords[:, :1, :]
+        for frame, lengths in zip(coords, boxes):
+            if lengths[0] > 0:
+                frame -= lengths * np.rint(frame / lengths)
+    return (coords - coords.mean(axis=1, keepdims=True)).astype(np.float32)
 
-        # Check if they are dummy boxes (huge values)
-        if np.min(boxes_diag) < 1e5:
-            use_pbc = True
-            boxes_diag_cp = cp.array(boxes_diag, dtype=dtype_gpu)
 
-    if batch_size is None:
-        batch_size = n_frames
-
-    cumulative_prob = cp.zeros((n_beads, n_beads), dtype=dtype_gpu)
-
-    # --- 2. Computation Loop ---
-    for i in range(0, n_frames, batch_size):
-        end = min(i + batch_size, n_frames)
-
-        # Slice Batch
-        batch_pos = traj_cp[i:end]  # (B, N, 3)
-
-        if use_pbc:
-            batch_box = boxes_diag_cp[i:end]  # (B, 3)
-
-        # Loop inside batch to keep memory usage O(N^2) instead of O(B * N^2)
-        # This is the safe strategy from your old function.
+def _accumulate_hic_gpu_batch(
+    cumulative_prob,
+    batch_pos_np,
+    mu,
+    rc,
+    p,
+    batch_boxes_diag_np,
+    diag_idx,
+    gpu_contact_function,
+) -> None:
+    batch_pos = cp.asarray(_center_gpu_frames(batch_pos_np, batch_boxes_diag_np))
+    mu, rc = cp.float32(mu), cp.float32(rc)
+    batch_box = (
+        cp.asarray(batch_boxes_diag_np, dtype=cp.float32)
+        if batch_boxes_diag_np is not None
+        else None
+    )
+    try:
         for j in range(batch_pos.shape[0]):
-            pos = batch_pos[j]  # (N, 3)
-
-            # A. Calculate Difference
+            pos = batch_pos[j]
             diff = pos[:, cp.newaxis, :] - pos[cp.newaxis, :, :]
-
-            # B. Apply PBC (MIC) if needed
-            if use_pbc:
-                box = batch_box[j]  # (3,)
-                # MIC: diff - box * round(diff/box)
+            if batch_box is not None and batch_boxes_diag_np[j, 0] > 0:
+                box = batch_box[j]
                 diff -= box * cp.round(diff / box)
-
-            # C. Distance
             r = cp.linalg.norm(diff, axis=-1)
-
-            # D. Probability Function
-            if p is not None:
-                # Add epsilon to prevent div by zero
-                term_power = 0.5 * (rc / (r + 1e-10)) ** p
-
-                prob = cp.where(r <= rc, 0.5 * (1 + cp.tanh(mu * (rc - r))), term_power)
+            del diff
+            x = mu * (rc - r)
+            if gpu_contact_function == "tanh":
+                prob = 0.5 * (1 + cp.tanh(x))
             else:
-                prob = 0.5 * (1 + cp.tanh(mu * (rc - r)))
-
-            # Zero out diagonal explicitly (self-contact)
-            # This cleans up any artifacts at r=0
-            prob[cp.arange(n_beads), cp.arange(n_beads)] = 0.0
-
-            # Accumulate
+                # sigmoid(2x) avoids cancellation near tanh(x) == -1.
+                # The exponent is nonpositive for both signs of x.
+                e = cp.exp(-2 * cp.abs(x))
+                prob = cp.where(x >= 0, 1.0, e) / (1.0 + e)
+                del e
+            del x
+            if p is not None:
+                tail = r > rc
+                denominator = cp.where(tail, r, 1.0)
+                prob = cp.where(tail, 0.5 * (rc / denominator) ** cp.float32(p), prob)
+                del tail, denominator
+            prob[diag_idx, diag_idx] = 0.0
             cumulative_prob += prob
+            del r, prob
+    finally:
+        del batch_pos, batch_box
 
-    # 3. Average
-    hic_matrix = cumulative_prob / n_frames
 
-    return cp.asnumpy(hic_matrix)
+def _calc_HiC_from_traj_array_gpu(
+    traj, mu, rc, p=None, boxes=None, batch_size=None, *, gpu_contact_function="tanh"
+):
+    """
+    Fully vectorized Hi-C calculation on GPU using CuPy.
+    Transfers only ``batch_size`` frames at a time to GPU and accumulates in float32.
+    Handles both PBC (if boxes provided) and Non-PBC (if boxes is None).
+    """
+    _check_gpu_contact_function(gpu_contact_function)
+    n_frames, n_beads, _ = traj.shape
+    if n_frames == 0:
+        raise ValueError("Trajectory must contain at least one frame")
+    if batch_size is not None and (not isinstance(batch_size, (int, np.integer)) or batch_size < 1):
+        raise ValueError("batch_size must be a positive integer")
+
+    boxes_diag = _contact_box_lengths(boxes, n_frames)
+
+    chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
+    cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
+    diag_idx = cp.arange(n_beads)
+
+    # --- 2. Computation Loop (stream batches from host to GPU) ---
+    try:
+        for i in range(0, n_frames, chunk_size):
+            end = min(i + chunk_size, n_frames)
+            batch_box = None if boxes_diag is None else boxes_diag[i:end]
+            _accumulate_hic_gpu_batch(
+                cumulative_prob, traj[i:end], mu, rc, p, batch_box, diag_idx, gpu_contact_function
+            )
+        hic_matrix = cp.asnumpy(cumulative_prob / n_frames)
+    finally:
+        del cumulative_prob, diag_idx
+        _free_cupy_memory_pool()
+
+    return hic_matrix
 
 
 # Function to wrap single-call processing (needed for Pool.map)
@@ -639,22 +741,36 @@ def _wrap_calc(subtraj_mu_rc_p):
 
 def _wrap_calc_pbc(args):
     sub_xyz, sub_box, mu, rc, p = args
-    return _calc_pbc_hic_cpu_serial(sub_xyz, sub_box, mu, rc, p)
+    return _pbc_contact_sum(sub_xyz, sub_box, mu, rc, p)
 
 
 def _calc_HiC_from_traj_array(traj, mu, rc, p):
-    # print('Computing probability of contact versus contour distance')
-    pol_size = traj.shape[1]
-    Prob = np.zeros((pol_size, pol_size))
-    for ii, snapshot in enumerate(traj):
-        Prob += _calc_prob(snapshot, mu, rc, p)
-    Prob = Prob / (ii + 1)
-    return Prob
+    if not len(traj):
+        raise ValueError("Trajectory must contain at least one frame")
+    total = np.zeros((traj.shape[1], traj.shape[1]))
+    for snapshot in traj:
+        total += _calc_prob(snapshot, mu, rc, p)
+    return total / len(traj)
 
 
 # =============================================================================
 # Helper Functions (Fixed Precision and Logic)
 # =============================================================================
+
+
+def _contact_box_lengths(boxes, n_frames):
+    """All-zero matrices are historical markers for individual nonperiodic frames."""
+    if boxes is None:
+        return None
+    boxes = np.asarray(boxes)
+    if boxes.shape != (n_frames, 3, 3):
+        raise ValueError("Expected one 3x3 periodic box per frame")
+    periodic = np.any(boxes != 0, axis=(1, 2))
+    if not np.any(periodic):
+        return None
+    lengths = np.zeros((n_frames, 3))
+    lengths[periodic] = _orthorhombic_lengths(boxes[periodic])
+    return lengths
 
 
 def _mic_distance(pos, box):
@@ -663,9 +779,8 @@ def _mic_distance(pos, box):
     Uses float64 for intermediate calculation to avoid precision artifacts.
     """
     # Ensure float64
-    pos = pos.astype(np.float64)
-    box = box.astype(np.float64)
-    L = np.diag(box)
+    pos = np.asarray(pos, dtype=np.float64)
+    L = _orthorhombic_lengths(box)
 
     diff = pos[:, np.newaxis, :] - pos[np.newaxis, :, :]
 
@@ -677,33 +792,22 @@ def _mic_distance(pos, box):
 
 
 def _calc_pbc_hic_cpu_serial(traj, boxes, mu, rc, p):
+    return (_pbc_contact_sum(traj, boxes, mu, rc, p) / len(traj)).astype(np.float32)
+
+
+def _pbc_contact_sum(traj, boxes, mu, rc, p):
     n_beads = traj.shape[1]
     total_prob = np.zeros((n_beads, n_beads), dtype=np.float64)  # Accumulate in double
 
     for i in range(traj.shape[0]):
-        # 1. Calculate Distance with PBC
+        if boxes is None or not np.any(boxes[i]):
+            total_prob += _calc_prob(traj[i], mu, rc, p)
+            continue
         r = _mic_distance(traj[i], boxes[i])
 
-        if p is not None:
-            # Safe division for power law
-            with np.errstate(divide="ignore", invalid="ignore"):
-                term_power = 0.5 * (rc / r) ** p
-            term_power[r == 0] = 0.0  # Fix diagonal
+        prob = _contact_probability(r, mu, rc, p)
 
-            prob = np.where(r <= rc, 0.5 * (1 + np.tanh(mu * (rc - r))), term_power)
-        else:
-            prob = 0.5 * (1 + np.tanh(mu * (rc - r)))
-
+        np.fill_diagonal(prob, 0.0)
         total_prob += prob
 
-    return (total_prob / traj.shape[0]).astype(np.float32)
-
-
-# def _calc_prob(data, mu, rc, p):
-#     r = distance.cdist(data, data, 'euclidean')
-#     f = np.where(
-#         r <= rc,
-#         0.5 * (1 + np.tanh(mu * (rc - r))),
-#         0.5 * (rc / r)**p
-#     )
-#     return f
+    return total_prob
