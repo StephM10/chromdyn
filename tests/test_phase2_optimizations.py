@@ -197,7 +197,7 @@ def test_writhe_vectorized_matches_legacy_and_handles_edge_cases():
         Analyzer.compute_writhe_trajectory(traj, method="unknown")
 
 
-def test_hic_gpu_streams_batches_and_accumulates_float64(tmp_path, monkeypatch):
+def test_hic_gpu_streams_batches_and_accumulates_float32(tmp_path, monkeypatch):
     recorded_shapes = []
     allocated_dtypes = []
     freed_calls = []
@@ -210,6 +210,7 @@ def test_hic_gpu_streams_batches_and_accumulates_float64(tmp_path, monkeypatch):
 
     def _asarray(obj, dtype=None):
         arr = np.asarray(obj, dtype=dtype)
+        assert arr.dtype == np.float32
         recorded_shapes.append(arr.shape)
         return _wrap(arr)
 
@@ -227,6 +228,8 @@ def test_hic_gpu_streams_batches_and_accumulates_float64(tmp_path, monkeypatch):
         arange=lambda *args, **kwargs: _wrap(np.arange(*args, **kwargs)),
         round=lambda x: _wrap(np.round(np.asarray(x))),
         where=lambda cond, a, b: _wrap(np.where(np.asarray(cond), np.asarray(a), np.asarray(b))),
+        abs=np.abs,
+        exp=np.exp,
         tanh=lambda x: _wrap(np.tanh(np.asarray(x))),
         linalg=SimpleNamespace(norm=lambda x, axis=-1: _wrap(np.linalg.norm(np.asarray(x), axis=axis))),
         asnumpy=lambda x: np.asarray(x).copy(),
@@ -240,6 +243,7 @@ def test_hic_gpu_streams_batches_and_accumulates_float64(tmp_path, monkeypatch):
     rng = np.random.default_rng(123)
     n_frames, n_beads = 10, 5
     coords = rng.uniform(0.0, 8.0, size=(n_frames, n_beads, 3)).astype(np.float32)
+    original = coords.copy()
     boxes = np.tile(np.eye(3) * 10.0, (n_frames, 1, 1))
 
     # 1. Direct array helper
@@ -249,7 +253,7 @@ def test_hic_gpu_streams_batches_and_accumulates_float64(tmp_path, monkeypatch):
     cpu_arr = hic_utils._calc_pbc_hic_cpu_serial(coords, boxes, mu=2.0, rc=2.0, p=3.0)
     np.testing.assert_allclose(gpu_arr, cpu_arr, atol=1e-6)
     assert all(shape[0] <= 3 for shape in recorded_shapes if len(shape) == 3)
-    assert allocated_dtypes == [np.dtype(np.float64)]
+    assert allocated_dtypes == [np.dtype(np.float32)]
     assert len(freed_calls) == 1
 
     # 2. CNDB non-PBC and PBC streaming paths
@@ -277,6 +281,23 @@ def test_hic_gpu_streams_batches_and_accumulates_float64(tmp_path, monkeypatch):
     cpu_pbc = hm.gen_pbc_hic_from_cndb(cndb_path, mu=2.0, rc=2.0, p=3.0, platform="CPU", parallel=False)
     np.testing.assert_allclose(gpu_pbc, cpu_pbc, atol=1e-6)
     assert all(shape[0] <= 3 for shape in recorded_shapes if len(shape) == 3)
+    assert allocated_dtypes == [np.dtype(np.float32)] * 3
+    np.testing.assert_array_equal(coords, original)
+
+    for entry in (hm.gen_hic_from_cndb, hm.gen_pbc_hic_from_cndb):
+        result = entry(cndb_path, platform="CUDA", batch_size=3, gpu_contact_function="sigmoid", p=3.)
+        expected = entry(cndb_path, platform="CPU", parallel=False, p=3.)
+        np.testing.assert_allclose(result, expected, atol=1e-6)
+        assert result.dtype == np.float32
+
+    # A float32 cast before centering would erase these separations.
+    offset = np.array([[[1e8, 0., 0.], [1e8 + 2., 0., 0.]],
+                       [[0., 0., 0.], [999999.9, 0., 0.]]])
+    lengths = np.stack([np.zeros((3, 3)), np.eye(3)*1e6])
+    result = hic_utils._calc_HiC_from_traj_array_gpu(offset, 2., 2., boxes=lengths)
+    np.testing.assert_allclose(result[0, 1], (.5 + .5*(1 + np.tanh(3.8)))/2, rtol=1e-6)
+    assert offset[0, 0, 0] == 1e8
+
 
 
 def test_import_without_cupy_and_compute_rg_are_quiet(capsys):

@@ -336,17 +336,22 @@ class HiCManager:
         normalize=False,
         topology=None,
         p2=0.5,
+        gpu_contact_function="tanh",
     ):
         """
         Generate a nonperiodic contact map from numerically sorted CNDB frames.
         `skip_frames` is an ordinal stride. The CPU reader streams one frame
         at a time, including when the legacy `parallel` argument is True.
         CUDA transfers up to `batch_size` frames at once (default at most 256).
+        CUDA uses FP32 after host-side centering. gpu_contact_function="tanh"
+        preserves the original formula. "sigmoid" reduces cancellation for
+        rare contacts. CPU and CPU fallback retain their FP64 calculation.
         The cutoff `rc` uses the trajectory's coordinate units.
         Set `normalize=True` to normalize using an explicit topology, then the
         embedded CNDB topology, then an adjacent topology.txt, in that order.
         With no topology, normalization uses the historical matrix convention.
         """
+        _check_gpu_contact_function(gpu_contact_function)
         platform = self._resolve_platform(platform)
         if platform.upper() == "CPU" and batch_size is not None:
             self.logger.warning(
@@ -376,6 +381,7 @@ class HiCManager:
                 p=p,
                 skip_frames=skip_frames,
                 batch_size=batch_size,
+                gpu_contact_function=gpu_contact_function,
             )
         self.logger.info(f"Generated HiC matrix of shape: {hic.shape}")
         return self._normalize_contacts(hic, p2, topology, traj_file) if normalize else hic
@@ -415,6 +421,7 @@ class HiCManager:
         p=None,
         skip_frames=1,
         batch_size: Optional[int] = None,
+        gpu_contact_function="tanh",
     ):
         """Stream CNDB frames in batches to GPU without loading full trajectory."""
         if batch_size is not None and (not isinstance(batch_size, (int, np.integer)) or batch_size < 1):
@@ -424,7 +431,7 @@ class HiCManager:
             n_frames = len(frame_keys)
             n_beads = pos[frame_keys[0]].shape[0]
             chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
-            cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float64)
+            cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
             diag_idx = cp.arange(n_beads)
             try:
                 for start in range(0, n_frames, chunk_size):
@@ -433,7 +440,7 @@ class HiCManager:
                     for idx, frame_key in enumerate(batch_keys):
                         batch_np[idx] = pos[frame_key][...]
                     _accumulate_hic_gpu_batch(
-                        cumulative_prob, batch_np, mu, rc, p, None, diag_idx
+                        cumulative_prob, batch_np, mu, rc, p, None, diag_idx, gpu_contact_function
                     )
                     del batch_np
                 hic_matrix = cp.asnumpy(cumulative_prob / n_frames)
@@ -459,6 +466,7 @@ class HiCManager:
         normalize=False,
         topology=None,
         p2=0.5,
+        gpu_contact_function="tanh",
     ):
         """
         Generates a Hi-C matrix from a CNDB trajectory file using PBC (Minimum Image Convention)
@@ -475,12 +483,15 @@ class HiCManager:
             parallel (bool): Use multiprocessing for CPU.
             skip_frames (int): Stride for reading frames.
             batch_size (int): Batch size for GPU calculation.
+            gpu_contact_function: CUDA only. "tanh" (default) or "sigmoid"
+                for weak contacts. Both preserve any power-law tail.
             normalize (bool): Apply the same topology-aware normalization as gen_hic_from_cndb.
             topology: Optional OpenMM topology or topology file overriding the CNDB.
             p2 (float): Target mean contact between second neighbors if normalized.
         """
         from .traj_utils import Trajectory
 
+        _check_gpu_contact_function(gpu_contact_function)
         platform = self._resolve_platform(platform)
         self.logger.info(f"Computing PBC Hi-C with mu={mu}, rc={rc}, p={p}...")
         # --- CUDA Platform ---
@@ -492,6 +503,7 @@ class HiCManager:
                 p=p,
                 skip_frames=skip_frames,
                 batch_size=batch_size,
+                gpu_contact_function=gpu_contact_function,
             )
             self.logger.info(f"Generated PBC HiC matrix of shape: {hic.shape}")
             return self._normalize_contacts(hic, p2, topology, traj_file) if normalize else hic
@@ -542,6 +554,7 @@ class HiCManager:
         p=None,
         skip_frames=1,
         batch_size: Optional[int] = None,
+        gpu_contact_function="tanh",
     ):
         """Stream CNDB frames and boxes in batches to GPU for PBC Hi-C."""
         from .traj_utils import Trajectory
@@ -559,7 +572,7 @@ class HiCManager:
             boxes = None if traj.box_vectors is None else traj.box_vectors[frame_positions]
             boxes_diag = _contact_box_lengths(boxes, n_frames)
             chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
-            cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float64)
+            cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
             diag_idx = cp.arange(n_beads)
             try:
                 for start in range(0, n_frames, chunk_size):
@@ -569,7 +582,7 @@ class HiCManager:
                         batch_pos[idx] = traj.cndb[traj.frame_keys[frame_idx]][...]
                     batch_box = None if boxes_diag is None else boxes_diag[start:end]
                     _accumulate_hic_gpu_batch(
-                        cumulative_prob, batch_pos, mu, rc, p, batch_box, diag_idx
+                        cumulative_prob, batch_pos, mu, rc, p, batch_box, diag_idx, gpu_contact_function
                     )
                     del batch_pos
                 return cp.asnumpy(cumulative_prob / n_frames)
@@ -617,6 +630,24 @@ def _free_cupy_memory_pool() -> None:
     free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
 
 
+def _check_gpu_contact_function(name):
+    if name not in ("tanh", "sigmoid"):
+        raise ValueError("gpu_contact_function must be 'tanh' or 'sigmoid'")
+
+
+def _center_gpu_frames(positions, boxes):
+    """Reduce offsets before rounding, without modifying caller-owned data."""
+    coords = np.asarray(positions, dtype=np.float64)
+    if boxes is not None:
+        # Anchor each frame to a bead before wrapping, so nearby beads on
+        # opposite sides of a large box stay close in the FP32 representation.
+        coords = coords - coords[:, :1, :]
+        for frame, lengths in zip(coords, boxes):
+            if lengths[0] > 0:
+                frame -= lengths * np.rint(frame / lengths)
+    return (coords - coords.mean(axis=1, keepdims=True)).astype(np.float32)
+
+
 def _accumulate_hic_gpu_batch(
     cumulative_prob,
     batch_pos_np,
@@ -625,10 +656,12 @@ def _accumulate_hic_gpu_batch(
     p,
     batch_boxes_diag_np,
     diag_idx,
+    gpu_contact_function,
 ) -> None:
-    batch_pos = cp.asarray(batch_pos_np, dtype=cp.float64)
+    batch_pos = cp.asarray(_center_gpu_frames(batch_pos_np, batch_boxes_diag_np))
+    mu, rc = cp.float32(mu), cp.float32(rc)
     batch_box = (
-        cp.asarray(batch_boxes_diag_np, dtype=cp.float64)
+        cp.asarray(batch_boxes_diag_np, dtype=cp.float32)
         if batch_boxes_diag_np is not None
         else None
     )
@@ -640,23 +673,38 @@ def _accumulate_hic_gpu_batch(
                 box = batch_box[j]
                 diff -= box * cp.round(diff / box)
             r = cp.linalg.norm(diff, axis=-1)
-            prob = 0.5 * (1 + cp.tanh(mu * (rc - r)))
+            del diff
+            x = mu * (rc - r)
+            if gpu_contact_function == "tanh":
+                prob = 0.5 * (1 + cp.tanh(x))
+            else:
+                # sigmoid(2x) avoids cancellation near tanh(x) == -1.
+                # The exponent is nonpositive for both signs of x.
+                e = cp.exp(-2 * cp.abs(x))
+                prob = cp.where(x >= 0, 1.0, e) / (1.0 + e)
+                del e
+            del x
             if p is not None:
                 tail = r > rc
                 denominator = cp.where(tail, r, 1.0)
-                prob = cp.where(tail, 0.5 * (rc / denominator) ** p, prob)
+                prob = cp.where(tail, 0.5 * (rc / denominator) ** cp.float32(p), prob)
+                del tail, denominator
             prob[diag_idx, diag_idx] = 0.0
             cumulative_prob += prob
+            del r, prob
     finally:
         del batch_pos, batch_box
 
 
-def _calc_HiC_from_traj_array_gpu(traj, mu, rc, p=None, boxes=None, batch_size=None):
+def _calc_HiC_from_traj_array_gpu(
+    traj, mu, rc, p=None, boxes=None, batch_size=None, *, gpu_contact_function="tanh"
+):
     """
     Fully vectorized Hi-C calculation on GPU using CuPy.
-    Transfers only ``batch_size`` frames at a time to GPU and accumulates in float64.
+    Transfers only ``batch_size`` frames at a time to GPU and accumulates in float32.
     Handles both PBC (if boxes provided) and Non-PBC (if boxes is None).
     """
+    _check_gpu_contact_function(gpu_contact_function)
     n_frames, n_beads, _ = traj.shape
     if n_frames == 0:
         raise ValueError("Trajectory must contain at least one frame")
@@ -666,7 +714,7 @@ def _calc_HiC_from_traj_array_gpu(traj, mu, rc, p=None, boxes=None, batch_size=N
     boxes_diag = _contact_box_lengths(boxes, n_frames)
 
     chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
-    cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float64)
+    cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
     diag_idx = cp.arange(n_beads)
 
     # --- 2. Computation Loop (stream batches from host to GPU) ---
@@ -675,7 +723,7 @@ def _calc_HiC_from_traj_array_gpu(traj, mu, rc, p=None, boxes=None, batch_size=N
             end = min(i + chunk_size, n_frames)
             batch_box = None if boxes_diag is None else boxes_diag[i:end]
             _accumulate_hic_gpu_batch(
-                cumulative_prob, traj[i:end], mu, rc, p, batch_box, diag_idx
+                cumulative_prob, traj[i:end], mu, rc, p, batch_box, diag_idx, gpu_contact_function
             )
         hic_matrix = cp.asnumpy(cumulative_prob / n_frames)
     finally:

@@ -429,7 +429,11 @@ def test_contact_maps_match_independent_scalar_reference(tmp_path, seed, dtype, 
         if periodic and device == "CPU":
             # The public CPU PBC matrix is rounded to float32 once.
             expected = expected.astype(np.float32)
-        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+        if device == "CUDA":
+            assert actual.dtype == np.float32
+            np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=1e-6)
+        else:
+            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
         np.testing.assert_array_equal(np.diag(actual), 0)
 
 
@@ -444,3 +448,32 @@ def test_random_hic_has_a_replayable_local_seed():
     a = manager().get_numpy_from_hic(8)
     np.testing.assert_array_equal(a, manager().get_numpy_from_hic(8))
     assert not np.array_equal(a, manager().get_numpy_from_hic(8, seed=847))
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_gpu_contact_function_validated_before_fallback(periodic):
+    hm = manager()
+    entry = hm.gen_pbc_hic_from_cndb if periodic else hm.gen_hic_from_cndb
+    with pytest.raises(ValueError, match="gpu_contact_function"):
+        entry("missing.cndb", platform="CUDA", gpu_contact_function="unknown")
+
+
+def test_cuda_sigmoid_resolves_rare_contacts():
+    if os.environ.get("CHROMDYN_TEST_GPU") != "1":
+        pytest.skip("optional CUDA")
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("No CUDA device")
+    target = 1e-6
+    distance = 2 + np.log(1 / target - 1) / 4
+    # Symmetric coordinates isolate probability rounding from coordinate rounding.
+    xyz = np.zeros((1, 4, 3))
+    xyz[0, :, 0] = [-distance / 2, distance / 2, -1000., 1000.]
+    calc = hic_utils._calc_HiC_from_traj_array_gpu
+    default = calc(xyz, 2., 2.)
+    np.testing.assert_array_equal(default, calc(xyz, 2., 2., gpu_contact_function="tanh"))
+    stable = calc(xyz, 2., 2., gpu_contact_function="sigmoid")
+    assert stable.dtype == np.float32
+    assert stable[0, 1] == pytest.approx(target, rel=3e-6, abs=0)
+    assert stable[0, 2] == 0
+    np.testing.assert_array_equal(stable, stable.T)
+    np.testing.assert_array_equal(np.diag(stable), 0)
