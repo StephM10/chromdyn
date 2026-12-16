@@ -1749,6 +1749,9 @@ class TrajectoryLoader:
 # self should be the object of the class Trajectory
 
 
+_UNREAD_BOXES = object()
+
+
 class Trajectory:
     """
     Trajectory class for processing cndb/xyz/pdb formats.
@@ -1773,7 +1776,7 @@ class Trajectory:
 
     def load(self, filename: str):
         """
-        Loads cndb file, including types, topology, and PBC box vectors.
+        Load frame keys, types and topology. Read box attributes only on demand.
         """
         handle = h5py.File(filename, "r")
         try:
@@ -1781,7 +1784,6 @@ class Trajectory:
             n_beads = 0
             types = []
             topology = None
-            boxes = None
             if keys:
                 first = handle[keys[0]]
                 if first.ndim != 2 or first.shape[1] != 3:
@@ -1798,11 +1800,6 @@ class Trajectory:
                 topology = self._load_topology_from_h5(handle, types if "types" in handle else None)
                 if topology is not None and topology.getNumAtoms() != n_beads:
                     raise ValueError("Embedded CNDB topology must have one atom per bead")
-                if "box" in first.attrs:
-                    boxes = np.empty((len(keys), 3, 3))
-                    boxes[0] = first.attrs["box"]
-                    for i, key in enumerate(keys[1:], start=1):
-                        boxes[i] = handle[key].attrs.get("box", boxes[i - 1])
             by_type = defaultdict(list)
             for i, label in enumerate(types):
                 by_type[label].append(i)
@@ -1816,9 +1813,62 @@ class Trajectory:
         self.frame_keys, self.n_frames, self.n_beads = keys, len(keys), n_beads
         self.chrom_seq = types
         self.unique_chrom_seq, self.dict_chrom_seq = set(by_type), dict(by_type)
-        self.topology, self.box_vectors = topology, boxes
+        self.topology = topology
+        self.box_vectors = _UNREAD_BOXES
         logger.info("Loaded %s: %d frames, %d beads.", filename, len(keys), n_beads)
         return self
+
+    @property
+    def box_vectors(self):
+        """All frame boxes on demand. Zero matrices mark nonperiodic frames."""
+        if self._boxes is _UNREAD_BOXES:
+            if self.cndb is None:
+                raise RuntimeError("Read box_vectors before closing the trajectory")
+            boxes = np.zeros((self.n_frames, 3, 3))
+            found = False
+            for i in range(self.n_frames):
+                box = self._box_at(i)
+                if box is not None:
+                    boxes[i] = box
+                    found = True
+            self.box_vectors = boxes if found else None
+        return self._boxes
+
+    @box_vectors.setter
+    def box_vectors(self, boxes):
+        self._boxes = boxes
+        self._last_box_index = -1
+        self._last_box = None
+
+    def _box_at(self, index, dataset=None):
+        """Resolve the nearest record at or before index, including skipped frames."""
+        if self._boxes is not _UNREAD_BOXES:
+            if self._boxes is None or np.ndim(self._boxes) == 2:
+                return self._boxes
+            return self._boxes[index]
+
+        # A forward traversal examines each gap at most once. A backward
+        # seek must never inherit a later frame's box.
+        stop = self._last_box_index if self._last_box_index <= index else -1
+        box = self._last_box if stop >= 0 else None
+        for i in range(index, stop, -1):
+            key = self.frame_keys[i]
+            ds = dataset if i == index and dataset is not None else self.cndb[key]
+            value = ds.attrs.get("box")
+            if value is not None:
+                box = np.asarray(value, dtype=float)
+                if box.shape != (3, 3) or not np.isfinite(box).all():
+                    raise ValueError(f"Expected a finite 3x3 box at CNDB frame {key}")
+                break  # An explicit zero matrix cancels the previous box.
+        self._last_box_index, self._last_box = index, box
+        return box
+
+    def _require_boxes(self, boxes, frames):
+        positions = self._frame_positions(frames)
+        missing = [0] if boxes is None else np.flatnonzero(~np.any(boxes, axis=(1, 2)))
+        if len(missing):
+            key = self.frame_keys[positions[missing[0]]]
+            raise ValueError(f"Missing periodic box vectors at CNDB frame {key}")
 
     def xyz(
         self,
@@ -1829,6 +1879,7 @@ class Trajectory:
         dtype=None,
         storage: str = "memory",
         memmap_path: Optional[str] = None,
+        return_boxes: bool = False,
     ):
         """
         Get the selected beads' 3D position from a **cndb** file for multiple frames.
@@ -1845,6 +1896,10 @@ class Trajectory:
             storage: 'memory' for a normal ndarray or 'memmap' for a disk-backed
                 array.
             memmap_path: Required output path when storage='memmap'.
+            return_boxes: Return (coordinates, boxes) for the selection. Missing
+                records inherit the latest box. Before the first record and
+                after an explicit zero, use nonperiodic distances. If no record
+                applies to any selected frame, boxes is None.
         """
         if self.cndb is None:
             raise RuntimeError("No file loaded. Call load() first.")
@@ -1868,13 +1923,24 @@ class Trajectory:
         count = self.n_beads if selection is None else len(selection)
         shape = (len(indices), count, len(columns))
         if not len(indices):
-            return np.empty(shape, dtype=dtype)
+            empty = np.empty(shape, dtype=dtype)
+            return (empty, None) if return_boxes else empty
         if selection is not None and not count:
             selection = np.empty(0, dtype=np.intp)
 
-        def read_frame(i):
+        boxes = np.zeros((len(indices), 3, 3)) if return_boxes else None
+        found_box = False
+
+        def read_frame(offset, i):
+            nonlocal found_box
             key = self.frame_keys[i]
-            frame = self.cndb[key][...]
+            dataset = self.cndb[key]
+            if return_boxes:
+                box = self._box_at(i, dataset)
+                if box is not None:
+                    boxes[offset] = box
+                    found_box = True
+            frame = dataset[...]
             if frame.shape != (self.n_beads, 3):
                 raise ValueError(f"CNDB frame {key} has inconsistent coordinate shape {frame.shape}")
             if selection is not None:
@@ -1883,7 +1949,7 @@ class Trajectory:
                 frame = np.take(frame, columns, axis=1)
             return frame
 
-        first = read_frame(indices[0])
+        first = read_frame(0, indices[0])
         out_dtype = first.dtype if dtype is None else dtype
         if storage == "memmap":
             if dtype is None:
@@ -1895,7 +1961,7 @@ class Trajectory:
             output = np.empty(shape, dtype=out_dtype)
         output[0] = first
         for offset, i in enumerate(indices[1:], start=1):
-            frame = read_frame(i)
+            frame = read_frame(offset, i)
             if dtype is None and storage == "memory" and frame.dtype != output.dtype:
                 # Match np.stack's promotion on mixed-precision files.
                 promoted = np.result_type(output.dtype, frame.dtype)
@@ -1906,6 +1972,8 @@ class Trajectory:
             output[offset] = frame
         if isinstance(output, np.memmap):
             output.flush()
+        if return_boxes:
+            return output, boxes if found_box else None
         return output
 
     def _frame_positions(self, frames):
@@ -2158,15 +2226,16 @@ class Trajectory:
         # ============================================================
         # 1. Load coordinates & types
         # ============================================================
+        box_to_use = box_vectors if use_pbc else None
         if positions is not None:
             all_positions = np.asarray(positions)
+            if use_pbc and box_vectors is None:
+                box_to_use = self.box_vectors
+        elif use_pbc and box_vectors is None:
+            all_positions, box_to_use = self.xyz(return_boxes=True)
         else:
-            all_positions = np.asarray(
-                self.xyz(frames=[0, None, 1], bead_selection=None)
-            )  # (T, N, 3)
+            all_positions = self.xyz()
 
-        source_box = box_vectors if box_vectors is not None else self.box_vectors
-        box_to_use = source_box if use_pbc else None
         if box_to_use is not None and np.ndim(box_to_use) == 3 and len(box_to_use) != len(all_positions):
             raise ValueError("Supply box_vectors for the selected frames or set use_pbc=False")
 
@@ -2182,6 +2251,9 @@ class Trajectory:
                 f"bead_types length ({bead_types.shape[0]}) must match "
                 f"number of beads in trajectory ({n_beads})"
             )
+
+        if use_pbc and box_vectors is None and box_to_use is not None and np.ndim(box_to_use) == 3:
+            self._require_boxes(box_to_use, (0, None, 1))
 
         if boundary_mode not in {"segment", "exclude_boundary", "include_boundary"}:
             raise ValueError(f"Unknown boundary_mode {boundary_mode!r}")
@@ -2289,18 +2361,13 @@ class Trajectory:
         Returns:
             np.ndarray: Wrapped coordinates with shape (T, N, 3).
         """
-        # 1. Get raw Unwrapped coordinates (T, N, 3)
-        # Directly reuse existing xyz function
-        coords_unwrapped = self.xyz(
-            frames=frames, bead_selection=bead_selection, xyz_cols=xyz_cols
+        coords_unwrapped, subset_boxes = self.xyz(
+            frames=frames, bead_selection=bead_selection, xyz_cols=xyz_cols, return_boxes=True
         )
-
-        # 2. Get and process Box Vectors
-        if self.box_vectors is None:
+        if subset_boxes is None:
             logger.warning("No box vectors found. Returning unwrapped coordinates.")
             return coords_unwrapped
-
-        subset_boxes = self.box_vectors[list(self._frame_positions(frames))]
+        self._require_boxes(subset_boxes, frames)
         box_lengths = _orthorhombic_lengths(subset_boxes)[:, np.asarray(xyz_cols)]
         return coords_unwrapped % box_lengths[:, np.newaxis, :]
 
@@ -2315,12 +2382,14 @@ class Trajectory:
 
     def check_if_wrapped(self):
         """Warn if a bond in the first frame crosses a minimum-image boundary."""
-        if self.box_vectors is None or not len(self.box_vectors):
+        box = self._box_at(0) if self.n_frames else self.box_vectors
+        if box is not None and np.ndim(box) == 3:
+            box = box[0] if len(box) else None
+        if box is None or not np.any(box):
             logger.info("Cannot check wrapping without periodic box vectors.")
             return
         coords = self.xyz(frames=[0, 1, 1])[0]
-        boxes = np.asarray(self.box_vectors)
-        half_box = _orthorhombic_lengths(boxes[0] if boxes.ndim == 3 else boxes) / 2
+        half_box = _orthorhombic_lengths(box) / 2
         for lo, hi in self._chain_ranges(len(coords)):
             if np.any(np.abs(np.diff(coords[lo:hi], axis=0)) > half_box):
                 logger.warning("A bond exceeds half the box along an axis. Data may be wrapped.")
@@ -2354,7 +2423,14 @@ class Trajectory:
         )
         if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
-        xyz = self.xyz(frames=frames)
+        boxes = None
+        if wrapped:
+            xyz, selected = self.xyz(frames=frames, return_boxes=True)
+            if len(xyz):
+                self._require_boxes(selected, frames)
+                boxes = _orthorhombic_lengths(selected)
+        else:
+            xyz = self.xyz(frames=frames)
         bead_types = np.asarray(self.chrom_seq if bead_types is None else bead_types)
         if bead_types.dtype.kind == 'S':
             bead_types = np.char.decode(bead_types, 'utf-8')
@@ -2362,11 +2438,6 @@ class Trajectory:
             raise ValueError("bead_types must have one label per particle")
         if not isinstance(s, (int, np.integer)) or not 0 < s < self.n_beads:
             raise ValueError(f"Separation s must be between 1 and {self.n_beads-1}")
-        boxes = None
-        if wrapped:
-            if self.box_vectors is None:
-                raise ValueError("wrapped distances require periodic box vectors")
-            boxes = _orthorhombic_lengths(self.box_vectors[list(self._frame_positions(frames))])
         if not len(xyz):
             return {}
         pairs = [(np.arange(lo, hi - s), np.arange(lo + s, hi))

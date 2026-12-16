@@ -512,10 +512,9 @@ class HiCManager:
         try:
             if normalize and topology is None:
                 topology = traj.topology
-            xyz = traj.xyz(frames=[0, None, skip_frames])
+            xyz, boxes = traj.xyz(frames=[0, None, skip_frames], return_boxes=True)
             if not len(xyz):
                 raise ValueError("No trajectory frames selected")
-            boxes = None if traj.box_vectors is None else traj.box_vectors[::skip_frames]
             boxes = _contact_box_lengths(boxes, len(xyz))
         finally:
             traj.close()
@@ -564,23 +563,22 @@ class HiCManager:
 
         traj = Trajectory(traj_file)
         try:
-            frame_positions = list(traj._frame_positions([0, None, skip_frames]))
+            frame_positions = traj._frame_positions([0, None, skip_frames])
             if not frame_positions:
                 raise ValueError("No trajectory frames selected")
             n_frames = len(frame_positions)
             n_beads = traj.n_beads
-            boxes = None if traj.box_vectors is None else traj.box_vectors[frame_positions]
-            boxes_diag = _contact_box_lengths(boxes, n_frames)
             chunk_size = min(n_frames, 256) if batch_size is None else int(batch_size)
             cumulative_prob = cp.zeros((n_beads, n_beads), dtype=cp.float32)
             diag_idx = cp.arange(n_beads)
             try:
                 for start in range(0, n_frames, chunk_size):
                     end = min(start + chunk_size, n_frames)
-                    batch_pos = np.empty((end - start, n_beads, 3), dtype=np.float64)
-                    for idx, frame_idx in enumerate(frame_positions[start:end]):
-                        batch_pos[idx] = traj.cndb[traj.frame_keys[frame_idx]][...]
-                    batch_box = None if boxes_diag is None else boxes_diag[start:end]
+                    batch_pos, boxes = traj.xyz(
+                        frames=(frame_positions[start], end * skip_frames, skip_frames),
+                        dtype=np.float64, return_boxes=True,
+                    )
+                    batch_box = _contact_box_lengths(boxes, len(batch_pos))
                     _accumulate_hic_gpu_batch(
                         cumulative_prob, batch_pos, mu, rc, p, batch_box, diag_idx, gpu_contact_function
                     )
