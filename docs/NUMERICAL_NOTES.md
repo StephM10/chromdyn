@@ -52,7 +52,10 @@ unavailability routes nonperiodic calculations to the CPU streaming reader.
 With topology, Hi-C normalization fixes first neighbors along each ordered chain
 to 1 and calibrates the mean of unique within-chain second neighbors to `p2`.
 A recorded end-to-end bond closes a ring. Interchain contacts retain their
-normalized values. [Topology sources and the six-bead example](UPDATE_REPORT_2026-12-02.md#多链-hi-c-归一化)
+normalized values. For two linear chains (0, 1, 2) and (3, 4, 5), only
+(0, 2) and (3, 5) set the second-neighbor scale. Pair (2, 3) is interchain.
+Pass an OpenMM topology, a topology table or a CNDB with matching bead
+order to `normalize_hic(raw_contacts, topology=...)`.
 
 ## Lengths and PDB export
 
@@ -144,9 +147,62 @@ all public writhe entry points reject NaN/Inf coordinates with `ValueError`,
 keeping invalid trajectories distinct from finite degenerate geometry;
 passing `method="legacy"` selects the original pairwise scalar implementation.
 
-Hi-C GPU calculation (`_calc_HiC_from_traj_array_gpu` and the streaming CUDA
-CNDB entry points) transfers at most `batch_size` frames to the device at a time
-and accumulates contact probabilities in `float64` before dividing by frame count.
+## CUDA Hi-C precision
+
+```python
+from chromdyn import HiCManager
+
+hm = HiCManager()
+contacts = hm.gen_hic_from_cndb("run.cndb", platform="CUDA")
+weak = hm.gen_hic_from_cndb(
+    "run.cndb", platform="CUDA", gpu_contact_function="sigmoid"
+)
+```
+
+The same keyword works with `gen_pbc_hic_from_cndb`. CPU calls and automatic
+CPU fallback keep the original double-precision calculation. The CPU PBC
+result is rounded to FP32 at the output boundary. CUDA produces an FP32 raw
+map. Topology-aware normalization can subsequently promote the result.
+
+The host computes each frame's arithmetic centroid and subtracts it in FP64.
+For periodic frames it first expresses positions relative to the first bead
+and maps those displacements to the nearest orthorhombic image. The GPU
+still applies the minimum-image convention to each pair. Zero box matrices
+denote nonperiodic frames. The input file and caller's arrays remain unchanged.
+
+This preserves small separations near large common offsets. For example,
+rounding 100000000 and 100000002 directly to FP32 makes their separation
+zero. Centering first gives −1 and +1. A separation across a box of length
+1000000 from 0 to 999999.9 should be 0.1. Centering alone can give 0.125,
+while mapping the displacement first gives approximately 0.100000001.
+Very large spatial extents and coordinates already rounded in the input file
+can still limit distance accuracy.
+
+Coordinates, box lengths, pair differences and the running sum use FP32 on
+CUDA. This halves storage for these arrays relative to FP64. At 20,000 beads,
+the dense difference tensor and sum alone require 4.8 GB and 1.6 GB in FP32.
+Other temporaries require additional memory. Frame batching limits input
+transfers but does not remove the quadratic cost of a dense map.
+
+### Why sigmoid can preserve weak contacts
+
+For `x = mu * (rc - r)`, both options evaluate the same mathematical function.
+
+- `"tanh"` (default) evaluates `0.5 * (1 + tanh(x))`. For negative x of large
+  magnitude, tanh rounds close to −1. Adding 1 cancels leading digits and
+  can return zero for a nonzero probability.
+- `"sigmoid"` evaluates `sigmoid(2*x)`. Set `e = exp(-2*abs(x))` and use
+  `e/(1+e)` for negative x or `1/(1+e)` otherwise. This avoids cancellation
+  and overflow in the exponential. Extremely small probabilities can still
+  underflow.
+
+For a single contact with `mu=rc=2` and `r=2+log(999999)/4`, the exact
+probability is 1e-6. A local CUDA FP32 calculation gave approximately
+1.013279e-6 with tanh and 9.999998e-7 with sigmoid. The relative errors
+were about 1.33% and 0.00002%, respectively. The advantage concerns the
+evaluation of weak contacts. Coordinate rounding and accumulation over
+many frames contribute separate errors. When `p` is supplied, the original
+power law overrides both functions for `r > rc`.
 
 ## Distribution scope
 
