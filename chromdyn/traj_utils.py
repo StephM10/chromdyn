@@ -12,6 +12,7 @@ from multiprocessing import Pool, cpu_count
 from typing import Dict, Union, List, Optional, Tuple
 from pathlib import Path
 import numpy as np
+from scipy.optimize import brentq
 from scipy.fft import next_fast_len, rfft as sp_rfft, irfft as sp_irfft
 import h5py
 import os
@@ -50,9 +51,11 @@ class Analyzer:
     """
 
     @staticmethod
-    def _empty_persistent_length_fit() -> dict:
+    def _empty_persistent_length_fit(fit_space="log") -> dict:
         """Return a consistent payload for fits without valid uncertainty."""
         return {
+            'fit_space': fit_space,
+            'fit_valid': False,
             'Lp': np.nan,
             'Lp_se': np.nan,
             'Lp_ci95': (np.nan, np.nan),
@@ -60,6 +63,9 @@ class Analyzer:
             'fit_slope_se': np.nan,
             'fit_cov': np.array([[np.nan]]),
             'fit_n_points': 0,
+            'fit_separations': np.empty(0, dtype=int),
+            'first_zero_s': np.nan,
+            'first_zero_length': np.nan,
             'r_squared': np.nan,
         }
 
@@ -69,69 +75,102 @@ class Analyzer:
         mean_bond_length: float,
         min_fit_points: int = 10,
         corr_threshold: float = 0.01,
+        *,
+        fit_space: str = "log",
+        fit_max_s: Optional[int] = None,
     ) -> dict:
         """
         Fit persistent length from tangent correlation and propagate fit uncertainty.
 
-        The fit uses the existing zero-intercept log-linear model:
-        ``log(C(s)) = slope * s`` and ``Lp = -mean_bond_length / slope``.
-        The returned covariance is one-dimensional because only ``slope`` is
-        fitted.
+        Fit exp(slope * s) at consecutive initial separations above
+        corr_threshold. Minimize residuals in log(C) or C itself. The
+        optional fit_max_s limits the regression only. Keep the historical
+        min_fit_points argument for callers that supplied it positionally.
+
+        Independently interpolate the first zero of C(s) on its original
+        scale. Return NaN if the measured curve ends or has a gap before then.
         """
-        tangent_corr = np.asarray(tangent_corr)
-        s_vals = np.arange(len(tangent_corr))
-        valid = (~np.isnan(tangent_corr)) & (tangent_corr > corr_threshold)
-        if len(valid) > 0:
-            valid[0] = False
+        corr = np.asarray(tangent_corr, dtype=float)
+        if corr.ndim != 1:
+            raise ValueError("Expected a one-dimensional tangent correlation.")
+        if not np.isfinite(corr_threshold) or corr_threshold < 0:
+            raise ValueError("corr_threshold must be finite and nonnegative.")
 
-        result = Analyzer._empty_persistent_length_fit()
-        n_fit = int(np.sum(valid))
+        if fit_space not in ("log", "raw"):
+            raise ValueError("fit_space must be 'log' or 'raw'")
+        if fit_max_s is not None and (
+            not isinstance(fit_max_s, (int, np.integer)) or fit_max_s < 2
+        ):
+            raise ValueError("fit_max_s must be an integer >= 2 or None")
+
+        result = Analyzer._empty_persistent_length_fit(fit_space)
+        if not corr.size or not np.isfinite(corr[0]) or corr[0] <= 0:
+            return result
+
+        # A subthreshold but still positive sample is valid for finding a zero.
+        # Never interpolate across missing samples.
+        gaps = np.flatnonzero(~np.isfinite(corr))
+        if gaps.size:
+            corr = corr[:gaps[0]]
+        crossings = np.flatnonzero(corr <= 0)
+        if crossings.size:
+            j = crossings[0]
+            s0 = (j - 1) + corr[j - 1] / (corr[j - 1] - corr[j])
+            result['first_zero_s'] = float(s0)
+            result['first_zero_length'] = float(s0 * mean_bond_length)
+
+        stop = np.flatnonzero(corr[1:] <= corr_threshold)
+        n_fit = int(stop[0]) if stop.size else corr.size - 1
+        if fit_max_s is not None:
+            n_fit = min(n_fit, int(fit_max_s))
+        s_fit = np.arange(1, n_fit + 1)
+        result['fit_separations'] = s_fit
         result['fit_n_points'] = n_fit
-
-        if n_fit < 2:
+        if n_fit < 2 or not np.isfinite(mean_bond_length) or mean_bond_length <= 0:
             return result
 
-        log_C = np.log(tangent_corr[valid])
-        s_fit = s_vals[valid]
-        x_sq_sum = np.dot(s_fit, s_fit)
-        if x_sq_sum <= 0:
-            return result
-
-        slope = np.dot(s_fit, log_C) / x_sq_sum
-        result['fit_slope'] = slope
-
-        if not np.isfinite(slope):
-            return result
-
-        if slope >= 0:
-            return result
-
-        Lp = -mean_bond_length / slope
-        y_pred = slope * s_fit
-        residuals = log_C - y_pred
-        ss_res = np.sum(residuals**2)
-        ss_tot = np.sum((log_C - np.mean(log_C))**2)
-        if ss_tot > 0:
-            r_squared = 1 - (ss_res / ss_tot)
+        values = corr[1:n_fit + 1]
+        if fit_space == "log":
+            target = np.log(values)
+            slope = np.dot(s_fit, target) / np.dot(s_fit, s_fit)
+            predicted = slope * s_fit
+            jac = s_fit
         else:
-            r_squared = 1.0
+            target = values
 
-        dof = n_fit - 1
-        slope_var = np.nan
-        slope_se = np.nan
-        Lp_se = np.nan
-        Lp_ci95 = (np.nan, np.nan)
-        if dof > 0:
-            residual_var = ss_res / dof
-            if np.isfinite(residual_var):
-                slope_var = residual_var / x_sq_sum
-                if slope_var >= 0:
-                    slope_se = np.sqrt(slope_var)
-                    Lp_se = abs(mean_bond_length / (slope**2)) * slope_se
-                    Lp_ci95 = (Lp - 1.96 * Lp_se, Lp + 1.96 * Lp_se)
+            # Solve d(SSE)/da = 0 for C(s) = exp(a*s). At the lower
+            # bracket every prediction is below the smallest observation.
+            def gradient(a):
+                model = np.exp(a * s_fit)
+                return np.dot(s_fit * model, model - target)
+
+            if gradient(0.) <= 0:
+                return result
+            slope = brentq(gradient, np.log(target.min()) - 1., 0., xtol=1e-15)
+            predicted = np.exp(slope * s_fit)
+            jac = s_fit * predicted
+
+        result['fit_slope'] = slope
+        if not np.isfinite(slope) or slope >= 0:
+            return result
+        Lp = -mean_bond_length / slope
+        if not np.isfinite(Lp) or Lp <= 0:
+            return result
+
+        ss_res = np.sum((target - predicted)**2)
+        ss_tot = np.sum((target - target.mean())**2)
+        r_squared = 1 - ss_res / ss_tot if np.ptp(target) > 0 and ss_tot > 0 else np.nan
+
+        # One fitted parameter. This local covariance describes residual
+        # scatter, not the uncertainty between independent trajectories.
+        slope_var = ss_res / (n_fit - 1) / np.dot(jac, jac)
+        slope_se = np.sqrt(slope_var)
+        Lp_se = Lp * slope_se / abs(slope)
+        Lp_ci95 = (Lp - 1.96 * Lp_se, Lp + 1.96 * Lp_se)
 
         result.update(
             {
+                'fit_valid': True,
                 'Lp': Lp,
                 'Lp_se': Lp_se,
                 'Lp_ci95': Lp_ci95,
@@ -504,6 +543,9 @@ class Analyzer:
         bond_indices: Optional[np.ndarray] = None,
         device: str = 'auto',
         box_vectors: Optional[np.ndarray] = None,
+        *,
+        fit_space: str = "log",
+        fit_max_s: Optional[int] = None,
     ) -> dict:
         R"""
         Compute the tangent-tangent correlation function and estimate persistent length.
@@ -522,20 +564,14 @@ class Analyzer:
             Coordinates array of shape (N, 3) for a single frame,
             or (T, N, 3) for a trajectory.
         max_s : int, optional
-            Maximum bond separation to compute.  If ``None``, determined
-            automatically from two competing constraints:
-
-            - **Upper bound** (noise): ``int(n_bonds * NOISE_FRAC)`` where
-              ``NOISE_FRAC = 0.5``.  At larger separations, too few tangent
-              pairs contribute per C(s) value → noisy.
-            - **Lower bound** (fit quality): ``MIN_FIT_POINTS = 10``.
-              Fewer data points make the exponential fit unreliable.
-
-            If upper < lower, the segment is too short for a robust Lp
-            estimate; C(s) is still computed up to the upper bound but
-            ``fit_reliable`` is set to ``False``.
-
-            A hard cap of 200 is always applied for computational cost.
+            Maximum measured separation. Default to half the bond count
+            (at most 200). Explicit values cannot exceed n_bonds - 1.
+        fit_space : {"log", "raw"}
+            Minimize squared residuals of log(C) (default) or C. Both use
+            C(s) = exp(slope*s) and the same initial positive window.
+        fit_max_s : int, optional
+            Inclusive upper limit on fitted steps, at least two. The full
+            measured range remains available for the first zero.
         bond_indices : np.ndarray, optional
             If provided, only these bond indices (into the full bond array)
             are used. This allows computing tangent correlations for a
@@ -556,7 +592,12 @@ class Analyzer:
             'contour_length'  : np.ndarray of shape (max_s + 1,)
                                 Cumulative contour distance = s * mean_bond_length.
             'Lp'              : float or np.nan
-                                Fitted persistent length (units of position).
+                                Local exponential length in position units.
+            'first_zero_s'    : float or np.nan
+                                First zero in bond steps, linearly interpolated
+                                before any gap. NaN if no zero is observed.
+            'first_zero_length': float or np.nan
+                                first_zero_s times the mean bond length.
             'Lp_se'           : float or np.nan
                                 Fit-based standard error of ``Lp`` from
                                 covariance propagation.
@@ -564,19 +605,28 @@ class Analyzer:
                                 Approximate 95% confidence interval for ``Lp``.
             'mean_bond_length': float
                                 Average bond length over all selected bonds/frames.
+            'fit_valid'       : bool
+                                A finite positive length from at least two points.
+                                Use this flag for the distribution of estimates.
             'fit_reliable'    : bool
-                                ``True`` if max_s >= MIN_FIT_POINTS, i.e. enough
-                                data points were available for a robust fit.
+                                Diagnostic only. False for invalid or flagged fits.
+            'fit_warnings'    : tuple
+                                Two points, low R-squared (<0.8), or undefined score.
+            'fit_space'       : str
+                                Space used to compute residuals, R-squared and covariance.
             'r_squared'       : float or np.nan
-                                Coefficient of determination (R^2) for the fit.
+                                Centered coefficient of determination in fit_space.
             'fit_slope'       : float or np.nan
-                                Fitted zero-intercept slope of ``log(C(s))`` vs ``s``.
+                                Exponential rate per bond step, -b/Lp.
             'fit_slope_se'    : float or np.nan
                                 Standard error of ``fit_slope``.
             'fit_cov'         : np.ndarray
                                 One-by-one covariance matrix for ``fit_slope``.
             'fit_n_points'    : int
-                                Number of positive correlation points used for fitting.
+                                Number of consecutive initial fit points.
+            'fit_separations' : np.ndarray
+                                Bond steps starting at 1, stopping before the
+                                first C(s) <= 0.01 or non-finite value.
             'fit_details'     : str
                                 Detailed reason for the reliability status.
         """
@@ -641,11 +691,7 @@ class Analyzer:
 
         n_bonds = unit_tangents.shape[1]  # M
 
-        # ---- Determine max_s: dual-bound logic ----
-        # Upper bound (noise): don't exceed this fraction of n_bonds so that
-        #   each C(s) is averaged over enough tangent pairs.
-        # Lower bound (fit):   need at least this many s-values for a
-        #   reliable exponential fit of ln C(s).
+        # Limit measured lags independently of the fit window.
         NOISE_FRAC = 0.5
         GLOBAL_CAP = 200  # absolute cap for computational cost
 
@@ -664,14 +710,9 @@ class Analyzer:
                 del positions_d, all_bond_vectors, all_bond_lengths
                 del safe_lengths, all_unit_tangents, unit_tangents, bond_lengths_sel
                 free_cupy_memory_pool(cupy_available=CUPY_AVAILABLE, cupy_module=cp)
-            return {
-                'tangent_corr': np.array([1.0]),
-                'contour_length': np.array([0.0]),
-                'mean_bond_length': mean_bl,
-                'fit_reliable': False,
-                'fit_details': "Segment too short to compute correlation.",
-                **Analyzer._empty_persistent_length_fit(),
-            }
+            return Analyzer._summarize_tangent_correlation(
+                np.array([1.]), mean_bl, fit_space=fit_space, fit_max_s=fit_max_s
+            )
 
         mean_bond_length = float(xp.mean(bond_lengths_sel))
 
@@ -698,62 +739,40 @@ class Analyzer:
         else:
             tangent_corr = np.asarray(tangent_corr_d)
 
-        return Analyzer._summarize_tangent_correlation(tangent_corr, mean_bond_length)
-
-    @staticmethod
-    def _summarize_tangent_correlation(tangent_corr, mean_bond_length):
-        # C(s) = exp(-s * b / Lp). Use the same fit checks for single and pooled curves.
-        max_s = len(tangent_corr) - 1
-        MIN_FIT_POINTS = 10
-        fit_reliable = max_s >= MIN_FIT_POINTS
-        s_vals = np.arange(max_s + 1)
-        contour_length = s_vals * mean_bond_length
-
-        fit_details = ""
-        if not fit_reliable:
-            fit_details = f"Segment too short (max_s={max_s} < {MIN_FIT_POINTS}). "
-
-        if max_s >= 1 and tangent_corr[1] <= 0:
-            fit_reliable = False
-            fit_details += (
-                "C(1) <= 0: Chain exhibits local anti-correlation or strong "
-                "flexibility. WLC model is inapplicable."
-            )
-
-        fit_result = Analyzer._fit_persistent_length_from_corr(
-            tangent_corr,
-            mean_bond_length=mean_bond_length,
-            min_fit_points=MIN_FIT_POINTS,
+        return Analyzer._summarize_tangent_correlation(
+            tangent_corr, mean_bond_length, fit_space=fit_space, fit_max_s=fit_max_s
         )
 
-        if fit_result['fit_n_points'] < 2:
-            if fit_reliable:
-                fit_reliable = False
-                fit_details += "Not enough positive C(s) data points for fitting."
-        elif not np.isfinite(fit_result['Lp']):
-            if fit_reliable:
-                fit_reliable = False
-                fit_details += "Persistent length fit produced a non-finite result."
-        elif fit_result['fit_slope'] >= 0:
-            if fit_reliable:
-                fit_reliable = False
-                fit_details += "Non-decaying correlation (slope >= 0)."
-        elif fit_reliable and fit_result['r_squared'] < 0.8:
-            fit_reliable = False
-            fit_details += f"Poor exponential fit (R^2 = {fit_result['r_squared']:.2f})."
-
-        if fit_reliable and not fit_details:
-            fit_details = "Fit is reliable."
+    @staticmethod
+    def _summarize_tangent_correlation(tangent_corr, mean_bond_length, *,
+                                       fit_space="log", fit_max_s=None):
+        fit = Analyzer._fit_persistent_length_from_corr(
+            tangent_corr, mean_bond_length, fit_space=fit_space, fit_max_s=fit_max_s,
+        )
+        warnings = []
+        if fit["fit_n_points"] < 2:
+            details = "Fewer than two consecutive initial correlations above threshold."
+        elif not fit["fit_valid"]:
+            details = "Expected positive mean bond length and a finite decaying fit."
+        else:
+            if fit["fit_n_points"] == 2:
+                warnings.append("Only two fit points.")
+            score = fit["r_squared"]
+            if not np.isfinite(score):
+                warnings.append("R-squared is undefined for constant data.")
+            elif score < 0.8:
+                warnings.append(f"Low {fit_space}-space R-squared ({score:.5g}).")
+            details = " ".join(warnings) or "Fit passed curve diagnostics."
 
         return {
             'tangent_corr': tangent_corr,
-            'contour_length': contour_length,
+            'contour_length': np.arange(len(tangent_corr)) * mean_bond_length,
             'mean_bond_length': mean_bond_length,
-            'fit_reliable': fit_reliable,
-            'fit_details': fit_details.strip(),
-            **fit_result,
+            'fit_reliable': fit["fit_valid"] and not warnings,
+            'fit_warnings': tuple(warnings),
+            'fit_details': details,
+            **fit,
         }
-
 
     @staticmethod
     def wrap_coordinates(positions: np.ndarray, box_vectors: np.ndarray) -> np.ndarray:
@@ -2135,6 +2154,9 @@ class Trajectory:
         use_pbc: bool = True,
         positions: Optional[np.ndarray] = None,
         box_vectors: Optional[np.ndarray] = None,
+        *,
+        fit_space: str = "log",
+        fit_max_s: Optional[int] = None,
     ):
         R"""
         Compute persistent length (Lp) classified by particle type.
@@ -2154,17 +2176,12 @@ class Trajectory:
             A list of custom bead types.  If provided, used instead of
             ``self.chrom_seq``.
         max_bond_sep : int, optional
-            Maximum bond-index separation *s* to compute.  ``None`` lets the
-            ``Analyzer`` auto-select using dual-bound logic:
-
-            - **Upper bound**: ``int(n_bonds * 0.5)`` — caps at half the
-              segment length so each C(s) is averaged over enough pairs.
-            - **Lower bound**: ``10`` data points minimum for a reliable
-              exponential fit.
-
-            When these bounds are incompatible (segment too short), C(s) is
-            still computed but ``fit_reliable`` is ``False`` and Lp may be
-            unreliable.
+            Maximum measured separation. Defaults to half the number
+            of bonds in each segment, capped at 200.
+        fit_space : {"log", "raw"}
+            Residual space for the exponential fit. Default is "log".
+        fit_max_s : int, optional
+            Inclusive upper limit for fitted steps, independent of max_bond_sep.
         device : str, default ``'auto'``
             Compute backend passed to ``Analyzer.compute_tangent_correlation``.
             ``'gpu'`` uses CuPy for acceleration (requires CuPy).
@@ -2207,13 +2224,21 @@ class Trajectory:
 
             - ``'tangent_corr'``    : np.ndarray, shape (max_s+1,) — C(s)
             - ``'contour_length'``  : np.ndarray, shape (max_s+1,) — s × ⟨b⟩
-            - ``'Lp'``              : float — fitted persistent length
+            - ``'Lp'``              : float — initial exponential length
+            - ``'first_zero_s'``    : float — interpolated first zero in bond steps
+            - ``'first_zero_length'``: float — first zero in contour units
+            - ``'fit_separations'`` : array — initial consecutive steps with C(s) > 0.01
             - ``'Lp_se'``           : float — fit-based standard error of Lp
             - ``'Lp_ci95'``         : tuple — approximate 95% confidence interval
             - ``'mean_bond_length'``: float — average bond length for that subset
-            - ``'fit_reliable'``    : bool — whether enough points for robust fit
+            - ``'fit_valid'``       : bool — finite positive estimate, usable for statistics
+            - ``'fit_reliable'``    : bool — diagnostic for this curve alone
+            - ``'fit_warnings'``    : tuple — diagnostic messages for finite estimates
+            - ``'segment_diagnostics'`` : list — individual checks with zero-based,
+              half-open bead bounds, independent of the pooled diagnostics
+            - ``'fit_space'``       : str — residual space used for fit and score
             - ``'r_squared'``       : float — R^2 value of the fit
-            - ``'fit_slope'``       : float — zero-intercept log-linear slope
+            - ``'fit_slope'``       : float — exponential rate per bond step
             - ``'fit_slope_se'``    : float — standard error of ``fit_slope``
             - ``'fit_cov'``         : np.ndarray — covariance matrix for slope
             - ``'fit_n_points'``    : int — number of points used in the fit
@@ -2224,15 +2249,11 @@ class Trajectory:
         For heterogeneous chains (e.g. A-B copolymer), the *general* result
         uses ALL bonds regardless of type, while each type entry only uses
         the bonds *within* contiguous segments of that type (subject to
-        ``boundary_mode``).  Segments with fewer than ``2 * MIN_FIT_POINTS``
-        bonds (= 20 by default, after boundary trimming) are skipped since
-        the dual-bound constraints cannot both be satisfied.
+        ``boundary_mode``). Each segment contributes its available pairs,
+        even if it has too few separations for a standalone estimate.
         """
 
-        # ============================================================
         bead_types = _type_result_labels(self.chrom_seq if custom_types is None else custom_types)
-        # 1. Load coordinates & types
-        # ============================================================
         box_to_use = box_vectors if use_pbc else None
         if positions is not None:
             all_positions = np.asarray(positions)
@@ -2262,34 +2283,43 @@ class Trajectory:
 
         def pooled(segments):
             curves = []
+            diagnostics = []
             for start, stop in segments:
                 bonds = stop - start - 1
-                if bonds > 0:
-                    result = Analyzer.compute_tangent_correlation(
-                        all_positions[:, start:stop], max_s=max_bond_sep,
-                        device=device, box_vectors=box_to_use,
-                    )
-                    curves.append((bonds, result))
+                if bonds < 1:
+                    continue
+                result = Analyzer.compute_tangent_correlation(
+                    all_positions[:, start:stop], max_s=max_bond_sep,
+                    device=device, box_vectors=box_to_use,
+                    fit_space=fit_space, fit_max_s=fit_max_s,
+                )
+                curves.append((bonds, result))
+                diagnostics.append({
+                    "start": start, "stop": stop,
+                    "fit_valid": result["fit_valid"], "fit_reliable": result["fit_reliable"],
+                    "fit_n_points": result["fit_n_points"], "r_squared": result["r_squared"],
+                    "Lp": result["Lp"], "fit_details": result["fit_details"],
+                })
             if not curves:
-                return {
-                    "tangent_corr": np.array([1.0]), "contour_length": np.array([0.0]),
-                    "mean_bond_length": np.nan, "fit_reliable": False,
-                    "fit_details": "No sufficiently long segments.",
-                    **Analyzer._empty_persistent_length_fit(),
-                }
-            if len(curves) == 1:
-                return curves[0][1]
-            size = max(len(r["tangent_corr"]) for _, r in curves)
-            sums, counts = np.zeros(size), np.zeros(size, dtype=int)
-            for bonds, result in curves:
-                corr = result["tangent_corr"]
-                pairs = bonds - np.arange(len(corr))
-                sums[:len(corr)] += corr * pairs
-                counts[:len(corr)] += pairs
-            mean_length = sum(n * r["mean_bond_length"] for n, r in curves) / counts[0]
-            result = Analyzer._summarize_tangent_correlation(sums / counts, mean_length)
-            if result["fit_reliable"] and not all(r["fit_reliable"] for _, r in curves):
-                result.update(fit_reliable=False, fit_details="Some individual segments were unreliable.")
+                result = Analyzer._summarize_tangent_correlation(
+                    np.array([1.]), np.nan, fit_space=fit_space, fit_max_s=fit_max_s
+                )
+                result["fit_details"] = "No segments with bonds."
+            elif len(curves) == 1:
+                result = curves[0][1]
+            else:
+                size = max(len(r["tangent_corr"]) for _, r in curves)
+                sums, counts = np.zeros(size), np.zeros(size, dtype=int)
+                for bonds, curve in curves:
+                    corr = curve["tangent_corr"]
+                    pairs = bonds - np.arange(len(corr))
+                    sums[:len(corr)] += corr * pairs
+                    counts[:len(corr)] += pairs
+                mean_length = sum(n * r["mean_bond_length"] for n, r in curves) / counts[0]
+                result = Analyzer._summarize_tangent_correlation(
+                    sums / counts, mean_length, fit_space=fit_space, fit_max_s=fit_max_s,
+                )
+            result["segment_diagnostics"] = diagnostics
             return result
 
         results = {"general": pooled(chains)}
@@ -2306,9 +2336,7 @@ class Trajectory:
                             start, stop = start + int(start > lo), stop - int(stop < hi)
                         elif boundary_mode == "include_boundary":
                             start, stop = max(lo, start - 1), min(hi, stop + 1)
-                        # Preserve the established minimum for type-specific fits.
-                        if stop - start - 1 >= 20:
-                            segments.append((start, stop))
+                        segments.append((start, stop))
                 results[str(label)] = pooled(segments)
         return results
 

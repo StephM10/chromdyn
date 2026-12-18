@@ -4,6 +4,13 @@
 
 ### Changes that affect existing runs
 
+- Persistence length fits now stop at the first missing correlation or
+  `C(s) <= 0.01` and report the first zero separately. Use `fit_space="raw"`
+  for direct exponential regression or keep the default `"log"`. Set
+  `fit_max_s` to limit the fit without truncating the measured curve.
+- Use `fit_valid` to collect finite positive estimates. `fit_reliable` flags
+  curve quality. Individual segment checks appear in `segment_diagnostics`
+  and no longer veto a pooled fit. Short segments contribute available pairs.
 - Type-to-type interactions now default to `mu=2.0, rc=2.0`. Pass
   `mu=5.0, rc=1.5` to reproduce the previous potential.
 - Active Brownian dynamics stores its active force separately from velocity.
@@ -37,6 +44,7 @@
 | PBC Hi-C with uneven worker partitions or nonzero self contacts | Regenerate maps with all selected frames and a zero diagonal. Recompute downstream normalization. |
 | Multi-chain Hi-C or linear ends treated as neighbors | Renormalize the raw contact map with the correct topology. Matrix-only calls retain legacy indexing. Recompute fractional diagonal means from integer counts if truncated. |
 | Multiple chains or unequal type segments in persistence fits | Recompute the tangent correlation and fit using within-chain pair counts at each separation. |
+| Later positive lobes, excluded short segments or persistence distributions filtered by fit quality | Recompute local lengths and report the fit space, retained separations and number of invalid estimates. |
 | Large absolute coordinates rounded before computing distances | Recompute contacts from the highest-precision trajectory available. Centering cannot recover digits already lost in the file. |
 | Long-lag velocity correlations, negative short-lag GPU MSD or spatial bins near boundaries | Recompute the affected curves using the corrected precision paths. |
 | PDB exported with inconsistent coordinate and box scales | Export again from the original positions and box. |
